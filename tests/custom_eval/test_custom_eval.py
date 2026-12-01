@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from custom_eval.answer import extract_answer
-from custom_eval.benchmarks._code import extract_code
+from custom_eval.benchmarks._code import extract_code, has_code_block
 from custom_eval.benchmarks.code_tasks import humaneval_program, lcb_prompt
 from custom_eval.benchmarks.if_tasks import _clean_kwargs, follow_instructions
 from custom_eval.config import (
@@ -35,7 +35,6 @@ def _config(**overrides: object) -> dict[str, object]:
     config: dict[str, object] = {
         "url": "https://h:8000/v1",
         "default_system_prompt": "Put the answer in <answer></answer>.",
-        "answer": ["<answer>", "</answer>"],
         "data_dir": "/data",
         "output_dir": "/out",
         "max_generation_workers": 8,
@@ -72,6 +71,23 @@ def test_extract_code_last_fenced_block() -> None:
     text = "```python\na = 1\n```\ntext\n```\nb = 2\n```"
     assert extract_code(text) == "b = 2"
     assert extract_code("def f():\n    return 1") == "def f():\n    return 1"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("```python\na = 1\n```", True),
+        ("Here:\n```\na = 1\n```\nDone.", True),
+        ("```python\na = 1\n```\ntext\n```\nb = 2\n```", True),
+        ("def f():\n    return 1", False),
+        ("```python\na = 1", False),  # unterminated block
+        ("a = 1 ```b``` c", False),  # two fences on one line: not a block
+    ],
+)
+def test_has_code_block_counts_fence_lines(text: str, expected: bool) -> None:
+    # True exactly when extract_code takes the code from a fenced block
+    assert has_code_block(text) is expected
+    assert (extract_code(text) != text) is expected
 
 
 def test_humaneval_program_body_and_full_function() -> None:
@@ -203,7 +219,7 @@ def test_lcb_v5_v6_build_every_problem_of_the_release(tmp_path: Path) -> None:
         path = tmp_path / "lighteval/code_generation_lite" / folder / "test.parquet"
         path.parent.mkdir(parents=True)
         pq.write_table(pa.Table.from_pylist(rows), path)
-    ctx = BuildContext(tmp_path, "<answer>", "</answer>", None)
+    ctx = BuildContext(tmp_path, None)
 
     release_v5 = ["v1_0", "v2_0", "v3_0", "v4_0", "v4_1", "v5_0"]
     for name, ids in (("lcb_v5", release_v5), ("lcb_v6", [*release_v5, "v6_0"])):
@@ -246,19 +262,39 @@ def test_system_prompt_per_benchmark() -> None:
 
 
 def test_example_configs() -> None:
+    from custom_eval.benchmarks import code_tasks, math_tasks
+
     examples = Path(__file__).parents[2] / "examples" / "custom_eval"
-    for name in ("config.yaml", "mistral_config.yaml"):
-        config = load_config(examples / name, {})
-        default = config["default_system_prompt"]
-        assert default is not None and "<answer></answer>" in default
-        for benchmark in config["benchmarks"]:
-            prompt = system_prompt(config, benchmark)
-            if benchmark in ("ifeval", "ifbench"):
-                # the anchored IF prompt: the same text for both, without the tags
-                assert prompt == system_prompt(config, "ifeval")
-                assert prompt is not None and "<answer>" not in prompt
-            else:
-                assert prompt == default
+    base = (
+        "You are a helpful assistant. The user will ask you a question and you "
+        "the assistant will solve it. The assistant first thinks about the "
+        "reasoning process internally and then provides the user with the answer."
+    )
+    math = (
+        f"{base}\nThe response must state the final answer exactly once, fully "
+        "enclosed in \\boxed{}, with nothing but the final answer inside it, "
+        'e.g. "The answer to 1+1 is \\boxed{2}".'
+    )
+    code = (
+        f"{base}\nPut the complete solution code in the last code block of the "
+        "response, fully enclosed between two ``` lines, with nothing but the "
+        "code inside it."
+    )
+    config = load_config(examples / "config.yaml", {})
+    assert "answer" not in config
+    # the default is the instruction-following prompt
+    assert config["default_system_prompt"] == base
+    math_names = [b.name for b in math_tasks.BENCHMARKS]
+    code_names = [b.name for b in code_tasks.BENCHMARKS]
+    for benchmark in config["benchmarks"]:
+        prompt = system_prompt(config, benchmark)
+        if benchmark in math_names:
+            assert prompt == math, benchmark
+        elif benchmark in code_names:
+            assert prompt == code, benchmark
+        else:
+            assert benchmark in ("ifeval", "ifbench")
+            assert prompt == base, benchmark
 
 
 @pytest.mark.parametrize(
@@ -269,8 +305,6 @@ def test_example_configs() -> None:
         {"benchmark_system_prompts": ["aime24"]},
         {"benchmark_system_prompts": {"ifeval": "not in benchmarks"}},
         {"benchmark_system_prompts": {"aime24": 1}},
-        {"answer": ["<answer>"]},
-        {"answer": ["", "</answer>"]},
         {"max_generation_workers": 0},
         {"max_generation_workers": True},
         {"max_score_workers": 0},
@@ -286,6 +320,14 @@ def test_example_configs() -> None:
 def test_validate_config_rejects(overrides: dict[str, object]) -> None:
     with pytest.raises(ConfigError):
         validate_config(_config(**overrides))
+
+
+@pytest.mark.parametrize(
+    "answer", [["<answer>", "</answer>"], ["\\boxed{", "}"], ["<answer>"], None]
+)
+def test_validate_config_accepts_deprecated_answer(answer: object) -> None:
+    # deprecated and ignored: any value is accepted
+    assert validate_config(_config(answer=answer))["answer"] == answer
 
 
 @pytest.mark.parametrize(
@@ -393,6 +435,8 @@ def test_check_resume(tmp_path: Path) -> None:
         max_score_workers=1,
     )
     check_resume(validate_config(moved), tmp_path)
+    # the deprecated `answer` is ignored, so it may change
+    check_resume(validate_config(_config(model="m", answer=["<a>", "</a>"])), tmp_path)
     for changed in (
         {"default_system_prompt": "other"},
         {"benchmark_system_prompts": {"aime24": "other"}},
@@ -783,6 +827,92 @@ async def test_score_pool_math500_extra_targets_accept_and_reject() -> None:
         assert (await _check(answer, (gold, *extra)))[0] is False, answer
 
 
+@pytest.mark.parametrize(
+    "completion,strict,lenient,format_followed",
+    [
+        ("The answer to 1+1 is \\boxed{2}.", 1.0, 1.0, True),
+        ("\\boxed{3} no, \\boxed{\\frac{4}{2}}", 1.0, 1.0, True),  # the last box
+        ("\\boxed{2} no, \\boxed{3}", 0.0, 0.0, True),
+        ("The answer is 2.", 0.0, 1.0, False),  # no box: lenient extraction
+        ("<answer>2</answer>", 0.0, 1.0, False),  # tags are not the format
+        ("\\boxed{2", 0.0, 1.0, False),  # unterminated box
+    ],
+)
+async def test_math_answer_strict_reads_the_last_boxed(
+    completion: str, strict: float, lenient: float, format_followed: bool
+) -> None:
+    from custom_eval._score_pool import configure_score_workers
+    from custom_eval.benchmarks._math import math_answer
+    from inspect_ai.model import ChatMessageUser, ModelName, ModelOutput
+    from inspect_ai.scorer import Target
+    from inspect_ai.solver import TaskState
+
+    configure_score_workers(2)
+    state = TaskState(
+        model=ModelName("mockllm/model"),
+        sample_id=1,
+        epoch=1,
+        input="1+1?",
+        messages=[ChatMessageUser(content="1+1?")],
+        output=ModelOutput.from_content("mockllm/model", completion),
+    )
+    score = await math_answer()(state, Target("2"))
+    assert score is not None and score.metadata is not None
+    assert score.value == {"strict": strict, "lenient": lenient}
+    assert score.metadata["format_followed"] is format_followed
+
+
+def test_if_format_rate_is_not_applicable() -> None:
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import benchmark_result, print_table
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    def sample(
+        i: int, value: dict[str, float], metadata: dict[str, object]
+    ) -> EvalSample:
+        return EvalSample(
+            id=i,
+            epoch=1,
+            input="q",
+            target="t",
+            output=ModelOutput.from_content("m", "\\boxed{1}"),
+            scores={"s": Score(value=value, metadata=metadata)},
+        )
+
+    ifeval = [
+        sample(
+            i,
+            {"prompt_strict": 1.0, "prompt_loose": 1.0},
+            {"follow_strict": [True], "follow_loose": [True]},
+        )
+        for i in range(2)
+    ]
+    math = [
+        sample(i, {"strict": 1.0, "lenient": 1.0}, {"format_followed": i == 0})
+        for i in range(2)
+    ]
+    results = [
+        benchmark_result(BENCHMARKS["ifeval"], "m", "u", 1, ifeval),
+        benchmark_result(BENCHMARKS["aime24"], "m", "u", 1, math),
+    ]
+    assert results[0]["format_rate"] is None
+    assert results[1]["format_rate"] == 0.5
+    console = Console(record=True, width=200)
+    print_table(results, BENCHMARKS, console)
+    rows = {
+        line.split("│")[1].strip(): [cell.strip() for cell in line.split("│")[1:-1]]
+        for line in console.export_text().splitlines()
+        if line.count("│") > 2
+    }
+    # Benchmark, Metric, Score, Strict, Lenient, Format, Truncated, Problems, Repeats
+    assert rows["ifeval"][4:6] == ["-", "-"]
+    assert rows["aime24"][4:6] == ["100.00 ± 0.00", "50.0"]
+
+
 def test_math500_build_applies_extra_targets(tmp_path: Path) -> None:
     from custom_eval.benchmarks import BuildContext
     from custom_eval.benchmarks.math_tasks import MATH500_EXTRA_TARGETS, _math500
@@ -791,7 +921,7 @@ def test_math500_build_applies_extra_targets(tmp_path: Path) -> None:
         path = tmp_path / "HuggingFaceH4" / "MATH-500" / "test.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        return BuildContext(tmp_path, "<answer>", "</answer>", None)
+        return BuildContext(tmp_path, None)
 
     def row(unique_id: str, answer: str) -> dict[str, str]:
         return {

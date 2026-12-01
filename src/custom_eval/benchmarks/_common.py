@@ -16,26 +16,24 @@ class BuildContext:
 
     Attributes:
         data_dir: Root data directory (Hub layout).
-        answer_open: Opening answer marker.
-        answer_close: Closing answer marker.
         judge: LLM judge config, if the run has one.
     """
 
     data_dir: Path
-    answer_open: str
-    answer_close: str
     judge: JudgeConfig | None
 
 
 @dataclass(frozen=True)
 class Benchmark:
-    """A benchmark of the suite.
+    r"""A benchmark of the suite.
 
     The task's scorer must return a dict `Score.value` holding every key in
-    `metrics` (each 0.0 or 1.0 per sample) and `Score.metadata["marker_found"]`
-    (whether the answer markers were found in the final output). With
-    `instruction_level`, `Score.metadata` also holds, for each check `c` in
-    (`strict`, `loose`), the list `f"follow_{c}"` of per-instruction verdicts.
+    `metrics` (each 0.0 or 1.0 per sample). With `has_format`,
+    `Score.metadata["format_followed"]` records whether the final output has
+    the benchmark's answer format (math: a `\boxed{}`; code: a fenced code
+    block). With `instruction_level`, `Score.metadata` also holds, for each
+    check `c` in (`strict`, `loose`), the list `f"follow_{c}"` of
+    per-instruction verdicts.
 
     Attributes:
         name: Name used in run configs.
@@ -48,6 +46,8 @@ class Benchmark:
             benchmark has a single extraction, e.g. code).
         label: What the headline measures, for the terminal table.
         instruction_level: Whether instruction-level accuracies are reported.
+        has_format: Whether the benchmark has an answer format, so a format
+            rate (False: the format rate is reported as not applicable).
     """
 
     name: str
@@ -58,6 +58,7 @@ class Benchmark:
     headline_lenient: str | None
     label: str
     instruction_level: bool
+    has_format: bool
 
 
 def score_metrics(keys: tuple[str, ...]) -> list[Metric | dict[str, list[Metric]]]:

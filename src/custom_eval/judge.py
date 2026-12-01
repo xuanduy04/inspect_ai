@@ -44,14 +44,14 @@ def judge_scorer(
     answer_close: str,
     use_answer: bool,
 ) -> Scorer:
-    """Build an LLM-judge scorer bound to the run's answer markers.
+    """Build an LLM-judge scorer bound to answer markers.
 
     Args:
         judge: Judge config.
         model: Judge model (see `judge_model`).
-        answer_open: Run's opening answer marker.
-        answer_close: Run's closing answer marker.
-        use_answer: Judge the text between the run's answer markers (True;
+        answer_open: Opening marker of the answer to judge.
+        answer_close: Closing marker of the answer to judge.
+        use_answer: Judge the text between the answer markers (True;
             no markers scores 0 without calling the judge) or the whole final
             output (False).
 

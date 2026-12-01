@@ -122,7 +122,9 @@ def benchmark_result(
 
     Every metric is the mean over all (problem, repeat) pairs, with its stderr
     clustered by problem. With several repeats, `pass@k` (k = repeats, any
-    repeat correct) and the per-repeat means are added.
+    repeat correct) and the per-repeat means are added. `format_rate` is the
+    share of outputs that follow the benchmark's answer format, None for a
+    benchmark without one.
     """
     by_problem: dict[Any, list[EvalSample]] = {}
     for sample in samples:
@@ -182,8 +184,10 @@ def benchmark_result(
         "headline_lenient": benchmark.headline_lenient,
         "metrics": metrics,
         "format_rate": _mean(
-            [float(_the_score(s).metadata["marker_found"]) for s in samples]
-        ),
+            [float(_the_score(s).metadata["format_followed"]) for s in samples]
+        )
+        if benchmark.has_format
+        else None,
         "truncation_rate": _mean(
             [float(s.output.stop_reason in TRUNCATED_STOP_REASONS) for s in samples]
         ),
@@ -337,7 +341,9 @@ def print_table(
             key = f"pass@{result['repeats']}"
             row.append(f"{100 * strict[key]:.2f}" if key in strict else "-")
         row += [
-            f"{100 * result['format_rate']:.1f}",
+            f"{100 * result['format_rate']:.1f}"
+            if result["format_rate"] is not None
+            else "-",
             f"{100 * result['truncation_rate']:.1f}",
             str(result["n_problems"]),
             str(result["repeats"]),

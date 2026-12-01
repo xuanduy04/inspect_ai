@@ -3,7 +3,6 @@ from types import ModuleType
 from typing import Any
 
 from custom_eval._score_pool import run_in_worker
-from custom_eval.answer import extract_answer
 from custom_eval.benchmarks._common import (
     Benchmark,
     BuildContext,
@@ -169,18 +168,15 @@ def check_instructions(
 
 
 @scorer(metrics=score_metrics(IF_METRICS))
-def instruction_following(checker: str, answer_open: str, answer_close: str) -> Scorer:
+def instruction_following(checker: str) -> Scorer:
     """IFEval / IFBench verification of the whole final output.
 
-    The answer markers play no part in what is checked: the whole final output
-    (reasoning excluded) is checked, strictly and loosely, as in the official
-    evaluation. `marker_found` is only recorded for the format rate. The checks
-    run in score workers.
+    The whole final output (reasoning excluded) is checked, strictly and
+    loosely, as in the official evaluation. There is no answer format, so no
+    format check. The checks run in score workers.
 
     Args:
         checker: `ifeval` (Google's checkers) or `ifbench` (AllenAI's).
-        answer_open: Opening answer marker (format rate only).
-        answer_close: Closing answer marker (format rate only).
     """
     # prepared here too, so a broken checker fails before generation starts
     checker_registry(checker)
@@ -200,7 +196,6 @@ def instruction_following(checker: str, answer_open: str, answer_close: str) -> 
             None,
             None,
         )
-        marker_found = extract_answer(completion, answer_open, answer_close) is not None
         return Score(
             value={
                 "prompt_strict": float(all(strict)),
@@ -208,7 +203,6 @@ def instruction_following(checker: str, answer_open: str, answer_close: str) -> 
             },
             answer=completion,
             metadata={
-                "marker_found": marker_found,
                 "follow_strict": strict,
                 "follow_loose": loose,
             },
@@ -239,7 +233,7 @@ def _task(name: str, spec: DataSpec, ctx: BuildContext) -> Task:
     return Task(
         name=name,
         dataset=MemoryDataset(samples, name=name),
-        scorer=instruction_following(name, ctx.answer_open, ctx.answer_close),
+        scorer=instruction_following(name),
     )
 
 
@@ -253,6 +247,7 @@ BENCHMARKS = [
         headline_lenient=None,
         label="prompt-level strict acc",
         instruction_level=True,
+        has_format=False,
     ),
     Benchmark(
         name="ifbench",
@@ -263,5 +258,6 @@ BENCHMARKS = [
         headline_lenient=None,
         label="prompt-level loose acc",
         instruction_level=True,
+        has_format=False,
     ),
 ]

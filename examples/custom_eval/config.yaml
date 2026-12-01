@@ -10,21 +10,26 @@ url: https://gpu-node-07:8000/v1
 
 # Inserted verbatim as the system message of every sample of every benchmark not listed in
 # benchmark_system_prompts. `null` sends no system message (the chat template's default then applies).
+# Here: the prompt for IFEval and IFBench (no answer-format instruction).
 default_system_prompt: |-
   You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
-  The response must state the final answer exactly once, fully enclosed in <answer></answer> tags, with nothing but the final answer inside the tags, e.g. "The answer to 1+1 is <answer>2</answer>".
 
 # Optional. Benchmarks that get their own system prompt instead (verbatim; `null` as above), keyed
-# by their names in `benchmarks`. Here IFEval and IFBench get the prompt without the answer-tag
-# instruction: `&if_prompt` names it and `*if_prompt` reuses it (a YAML anchor and alias).
+# by their names in `benchmarks`. Here math asks for the final answer in \boxed{} (what the strict
+# score reads) and code for the solution in a fenced code block (what the format rate counts).
+# `&math_prompt` names a prompt and `*math_prompt` reuses it (a YAML anchor and alias).
 benchmark_system_prompts:
-  ifeval: &if_prompt |-
+  math500: &math_prompt |-
     You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
-  ifbench: *if_prompt
-
-# Final-answer markers. Only the last marker pair in the output counts.
-# Other examples: ["\\boxed{", "}"]   ["Final answer:", ""]
-answer: ["<answer>", "</answer>"]
+    The response must state the final answer exactly once, fully enclosed in \boxed{}, with nothing but the final answer inside it, e.g. "The answer to 1+1 is \boxed{2}".
+  aime24: *math_prompt
+  aime25: *math_prompt
+  humaneval: &code_prompt |-
+    You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
+    Put the complete solution code in the last code block of the response, fully enclosed between two ``` lines, with nothing but the code inside it.
+  mbpp: *code_prompt
+  lcb_v5: *code_prompt
+  lcb_v6: *code_prompt
 
 # Datasets in the Hugging Face layout: <data_dir>/<org>/<name>/...
 # Missing ones are fetched with $PATH_TO_CUSTOM_HFD if that is set.

@@ -12,8 +12,8 @@ from custom_eval._vendor.lcb.check import decode_tests
 from custom_eval.benchmarks._code import (
     PLUS_PROGRAM_TIMEOUT_S,
     PROGRAM_TIMEOUT_S,
-    code_source,
     extract_code,
+    has_code_block,
     run_lcb,
     run_program,
 )
@@ -121,23 +121,20 @@ def _read_test(path: str) -> str:
 
 
 @scorer(metrics=score_metrics(CODE_METRICS))
-def code_pass(benchmark: str, answer_open: str, answer_close: str) -> Scorer:
+def code_pass(benchmark: str) -> Scorer:
     """Run the extracted code against the benchmark's tests.
 
-    The code comes from between the last answer markers if present, else from
-    the whole final output; within that, the last fenced code block if any.
+    The code is the last fenced code block of the final output (reasoning
+    excluded), else the whole final output. `format_followed`: whether there is
+    a fenced code block (two lines containing three backticks).
 
     Args:
         benchmark: `humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus` or `lcb`.
-        answer_open: Opening answer marker.
-        answer_close: Closing answer marker.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
-        source, marker_found = code_source(
-            state.output.completion, answer_open, answer_close
-        )
-        code = extract_code(source)
+        completion = state.output.completion
+        code = extract_code(completion)
         meta = state.metadata
         if benchmark == "humaneval":
             passed, details = await run_program(
@@ -173,7 +170,7 @@ def code_pass(benchmark: str, answer_open: str, answer_close: str) -> Scorer:
         return Score(
             value={"pass": float(passed)},
             answer=code,
-            metadata={"marker_found": marker_found, **details},
+            metadata={"format_followed": has_code_block(completion), **details},
         )
 
     return score
@@ -195,7 +192,7 @@ def _humaneval(ctx: BuildContext) -> Task:
     return Task(
         name="humaneval",
         dataset=MemoryDataset(samples, name="humaneval"),
-        scorer=code_pass("humaneval", ctx.answer_open, ctx.answer_close),
+        scorer=code_pass("humaneval"),
         sandbox="local",
     )
 
@@ -216,7 +213,7 @@ def _mbpp(ctx: BuildContext) -> Task:
     return Task(
         name="mbpp",
         dataset=MemoryDataset(samples, name="mbpp"),
-        scorer=code_pass("mbpp", ctx.answer_open, ctx.answer_close),
+        scorer=code_pass("mbpp"),
         sandbox="local",
     )
 
@@ -241,7 +238,7 @@ def _humaneval_plus(ctx: BuildContext) -> Task:
     return Task(
         name="humaneval_plus",
         dataset=MemoryDataset(samples, name="humaneval_plus"),
-        scorer=code_pass("humaneval_plus", ctx.answer_open, ctx.answer_close),
+        scorer=code_pass("humaneval_plus"),
         sandbox="local",
     )
 
@@ -266,7 +263,7 @@ def _mbpp_plus(ctx: BuildContext) -> Task:
     return Task(
         name="mbpp_plus",
         dataset=MemoryDataset(samples, name="mbpp_plus"),
-        scorer=code_pass("mbpp_plus", ctx.answer_open, ctx.answer_close),
+        scorer=code_pass("mbpp_plus"),
         sandbox="local",
     )
 
@@ -308,7 +305,7 @@ def _lcb(variant: LcbVariant, ctx: BuildContext) -> Task:
     return Task(
         name=variant.name,
         dataset=MemoryDataset(samples, name=variant.name),
-        scorer=code_pass("lcb", ctx.answer_open, ctx.answer_close),
+        scorer=code_pass("lcb"),
         sandbox="local",
     )
 
@@ -359,6 +356,7 @@ def _code_benchmark(
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        has_format=True,
     )
 
 
@@ -376,6 +374,7 @@ BENCHMARKS = [
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        has_format=True,
     ),
     Benchmark(
         name="mbpp",
@@ -386,6 +385,7 @@ BENCHMARKS = [
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        has_format=True,
     ),
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),
     _code_benchmark("mbpp_plus", (MBPP_PLUS,), _mbpp_plus),

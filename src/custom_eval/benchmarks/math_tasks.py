@@ -71,7 +71,7 @@ def _task(name: str, samples: list[Sample], ctx: BuildContext) -> Task:
     return Task(
         name=name,
         dataset=MemoryDataset(samples, name=name),
-        scorer=math_answer(ctx.answer_open, ctx.answer_close),
+        scorer=math_answer(),
     )
 
 
@@ -134,6 +134,7 @@ def _math_benchmark(
         headline_lenient="lenient",
         label="accuracy",
         instruction_level=False,
+        has_format=True,
     )
 
 
@@ -147,6 +148,7 @@ BENCHMARKS = [
         headline_lenient="lenient",
         label="accuracy",
         instruction_level=False,
+        has_format=True,
     ),
     Benchmark(
         name="aime24",
@@ -157,6 +159,7 @@ BENCHMARKS = [
         headline_lenient="lenient",
         label="accuracy",
         instruction_level=False,
+        has_format=True,
     ),
     Benchmark(
         name="aime25",
@@ -167,6 +170,7 @@ BENCHMARKS = [
         headline_lenient="lenient",
         label="accuracy",
         instruction_level=False,
+        has_format=True,
     ),
     _math_benchmark("aime26", AIME26, lambda ctx: _matharena("aime26", AIME26, ctx)),
     _math_benchmark(

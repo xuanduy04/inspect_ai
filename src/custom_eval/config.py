@@ -47,8 +47,9 @@ class RunConfig(TypedDict):
             by their names in `benchmarks`. Each replaces
             `default_system_prompt` for that benchmark; `null` sends no system
             message.
-        answer: `[open, close]` markers around the final answer, e.g.
-            `["<answer>", "</answer>"]` or `["\boxed{", "}"]`.
+        answer: Deprecated and ignored. Answers are no longer read between
+            configurable markers: math reads the last `\boxed{}`, code the last
+            fenced block, and IFEval / IFBench the whole final output.
         data_dir: Root directory holding the datasets in the Hub layout
             (`<data_dir>/<org>/<name>/...`).
         output_dir: Parent directory of the run folders. Every run writes its
@@ -75,7 +76,7 @@ class RunConfig(TypedDict):
     model: NotRequired[str]
     default_system_prompt: str | None
     benchmark_system_prompts: NotRequired[dict[str, str | None]]
-    answer: list[str]
+    answer: NotRequired[Any]
     data_dir: str
     output_dir: str
     exp_name: NotRequired[str | None]
@@ -151,7 +152,6 @@ def validate_config(data: Any) -> RunConfig:
         required={
             "url": (str,),
             "default_system_prompt": (str, type(None)),
-            "answer": (list,),
             "data_dir": (str,),
             "output_dir": (str,),
             "max_generation_workers": (int,),
@@ -161,13 +161,13 @@ def validate_config(data: Any) -> RunConfig:
         optional={
             "model": (str,),
             "benchmark_system_prompts": (dict,),
+            "answer": (object,),
             "exp_name": (str, type(None)),
             "repeats": (int,),
             "sampling": (dict,),
             "judge": (dict,),
         },
     )
-    _check_markers("config", data["answer"])
     if data["max_generation_workers"] < 1:
         raise ConfigError("config.max_generation_workers: must be >= 1")
     if data["max_score_workers"] < 1:
