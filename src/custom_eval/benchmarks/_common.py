@@ -1,13 +1,18 @@
+import gzip
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from custom_eval.config import JudgeConfig
 from custom_eval.download import DataSpec
 from inspect_ai import Task
 from inspect_ai.scorer import Metric, mean, stderr
+
+WINRATE_METRICS = ("win_rate", "tie_rate")
+"""Score keys of every win-rate benchmark (`table="winrate"`): our response
+picked in both judge calls, or in exactly one."""
 
 
 @dataclass(frozen=True)
@@ -32,22 +37,32 @@ class Benchmark:
     """A benchmark of the suite.
 
     The task's scorer must return a dict `Score.value` holding every key in
-    `metrics` (each 0.0 or 1.0 per sample) and `Score.metadata["marker_found"]`
-    (whether the answer markers were found in the final output). With
-    `instruction_level`, `Score.metadata` also holds, for each check `c` in
-    (`strict`, `loose`), the list `f"follow_{c}"` of per-instruction verdicts.
+    `metrics` (each 0.0 or 1.0 per sample). With `format_rate`,
+    `Score.metadata["marker_found"]` says whether the answer markers were found
+    in the final output. With `instruction_level`, `Score.metadata` also holds,
+    for each check `c` in (`strict`, `loose`), the list `f"follow_{c}"` of
+    per-instruction verdicts.
 
     Attributes:
         name: Name used in run configs.
         data: Dataset files the benchmark reads.
         build: Builds the task (dataset, scorer, sandbox; no solver, no
             epochs).
-        metrics: Score keys, all per-sample pass/fail.
-        headline: Key shown in the terminal table's strict column.
-        headline_lenient: Key shown in the lenient column (None when the
-            benchmark has a single extraction, e.g. code).
-        label: What the headline measures, for the terminal table.
+        metrics: Score keys, all per-sample 0/1. A win-rate benchmark has
+            `WINRATE_METRICS`.
+        headline: Key reported as the benchmark's score (the terminal tables'
+            Score column, `results.jsonl`).
+        headline_lenient: Key shown in the accuracy table's lenient column
+            (None when the benchmark has a single extraction, e.g. code).
+        label: What the headline measures, for the accuracy table.
         instruction_level: Whether instruction-level accuracies are reported.
+        judge: Whether the benchmark needs the run's LLM judge (`judge:` in the
+            config), which its scorer gets as the model role
+            `custom_eval.judge.JUDGE_ROLE`.
+        table: Terminal table showing the benchmark: `accuracy` (strict,
+            lenient, pass@k) or `winrate` (win and tie rates vs a reference).
+        format_rate: Whether the format rate (share of outputs holding the
+            answer markers) is reported.
     """
 
     name: str
@@ -58,6 +73,9 @@ class Benchmark:
     headline_lenient: str | None
     label: str
     instruction_level: bool
+    judge: bool
+    table: Literal["accuracy", "winrate"]
+    format_rate: bool
 
 
 def score_metrics(keys: tuple[str, ...]) -> list[Metric | dict[str, list[Metric]]]:
@@ -66,10 +84,11 @@ def score_metrics(keys: tuple[str, ...]) -> list[Metric | dict[str, list[Metric]
 
 
 def read_jsonl(files: list[Path]) -> list[dict[str, Any]]:
-    """Read rows from jsonl files, in file order."""
+    """Read rows from jsonl files (gzip-compressed if named `*.gz`), in file order."""
     rows: list[dict[str, Any]] = []
     for file in files:
-        with open(file, encoding="utf-8") as f:
+        opener = gzip.open if file.suffix == ".gz" else open
+        with opener(file, "rt", encoding="utf-8") as f:
             rows.extend(json.loads(line) for line in f if line.strip())
     return rows
 

@@ -16,7 +16,7 @@ from custom_eval.config import (
     system_prompt,
 )
 from custom_eval.download import DataMissingError, ensure_data
-from custom_eval.judge import judge_model
+from custom_eval.judge import JUDGE_ROLE, judge_model
 from custom_eval.model import (
     ModelLookupError,
     api_base,
@@ -116,6 +116,9 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
             f"config.benchmarks: unknown {unknown}; available: {sorted(BENCHMARKS)}"
         )
     benchmarks = [BENCHMARKS[b] for b in config["benchmarks"]]
+    judged = [b.name for b in benchmarks if b.judge]
+    if judged and "judge" not in config:
+        raise ConfigError(f"config.judge: required by {judged}")
 
     data_dir = Path(config["data_dir"])
     ensure_data([spec for b in benchmarks for spec in b.data], data_dir)
@@ -162,7 +165,11 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     model = connect_model(url, model_id, sampling, generation_workers)
     if judge is not None:
         # connect now so a bad judge URL fails before generation starts
-        judge_model(judge, generation_workers)
+        judge_llm = judge_model(judge, generation_workers)
+        tasks = [
+            task_with(task, model_roles={JUDGE_ROLE: judge_llm}) if b.judge else task
+            for b, task in zip(benchmarks, tasks, strict=True)
+        ]
 
     if resume_dir is None:
         run_dir = create_run_dir(config["output_dir"], exp_name(config), model_id)
@@ -179,8 +186,9 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     # Generation and scoring are separate pools: every sample may be active at
     # once (max_samples), so a sample being scored never holds back another's
     # generation. Requests are capped by generation_workers (the model's
-    # max_connections); CPU scoring by max_score_workers (score slots, and
-    # max_subprocesses so Inspect's own subprocess cap is not lower).
+    # max_connections, and separately the judge's); CPU scoring by
+    # max_score_workers (score slots, and max_subprocesses so Inspect's own
+    # subprocess cap is not lower).
     _, headers = eval_set(
         tasks,
         log_dir=str(log_dir),

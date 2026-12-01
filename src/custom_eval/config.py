@@ -7,26 +7,22 @@ from typing_extensions import NotRequired, TypedDict
 
 
 class JudgeConfig(TypedDict):
-    """LLM judge served by vLLM (used by benchmarks that need a judge).
+    """LLM judge served by vLLM, for the benchmarks that need one.
+
+    Each judged benchmark hard-codes its judge prompt and how it reads the
+    verdict (e.g. `hh_helpful_winrate` uses DPO's prompt); the config only says
+    where the judge is served and how to sample it.
 
     Attributes:
-        url: Base URL of the vLLM server serving the judge.
+        url: Base URL of the vLLM server serving the judge (with or without the
+            trailing `/v1`).
         model: Served model id to use. If absent, the server must serve exactly
             one model.
-        prompt: Judge prompt template. `{question}`, `{response}` and
-            `{target}` are replaced verbatim; no other text is touched.
-        answer: `[open, close]` markers around the judge's verdict. The last
-            marker in the judge's output is used.
-        scores: Verdict (text between the markers, stripped) to score value.
-            A verdict not listed here scores 0.
         sampling: Request parameters for the judge. Absent keys are not sent.
     """
 
     url: str
     model: NotRequired[str]
-    prompt: str
-    answer: list[str]
-    scores: dict[str, float]
     sampling: NotRequired[dict[str, Any]]
 
 
@@ -68,7 +64,7 @@ class RunConfig(TypedDict):
         repeats: Generations per problem (default 1).
         sampling: Request parameters. Absent keys are not sent, so the server's
             defaults apply.
-        judge: LLM judge, for benchmarks that need one.
+        judge: LLM judge; required when a benchmark that needs one is listed.
     """
 
     url: str
@@ -199,24 +195,9 @@ def validate_config(data: Any) -> RunConfig:
         _check_keys(
             "config.judge",
             judge,
-            required={
-                "url": (str,),
-                "prompt": (str,),
-                "answer": (list,),
-                "scores": (dict,),
-            },
+            required={"url": (str,)},
             optional={"model": (str,), "sampling": (dict,)},
         )
-        _check_markers("config.judge", judge["answer"])
-        for verdict, value in judge["scores"].items():
-            if not isinstance(verdict, str) or isinstance(value, bool):
-                raise ConfigError(
-                    f"config.judge.scores: expected verdict: number, got {verdict!r}: {value!r}"
-                )
-            if not isinstance(value, int | float):
-                raise ConfigError(
-                    f"config.judge.scores: expected verdict: number, got {verdict!r}: {value!r}"
-                )
         if "sampling" in judge:
             _check_sampling("config.judge", judge["sampling"])
     return data  # type: ignore[return-value]

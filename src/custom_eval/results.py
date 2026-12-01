@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from custom_eval.benchmarks import Benchmark
+from custom_eval.benchmarks._common import WINRATE_METRICS
 from custom_eval.benchmarks.if_tasks import CHECKS
 from inspect_ai.log import EvalLog, EvalSample
 from inspect_ai.model import ContentReasoning, ContentText
@@ -121,8 +122,9 @@ def benchmark_result(
     """One `results_metadata.jsonl` line: a benchmark's metrics and run details.
 
     Every metric is the mean over all (problem, repeat) pairs, with its stderr
-    clustered by problem. With several repeats, `pass@k` (k = repeats, any
-    repeat correct) and the per-repeat means are added.
+    clustered by problem. With several repeats, the per-repeat means are added,
+    and for accuracy benchmarks `pass@k` (k = repeats, any repeat correct).
+    `format_rate` is None for a benchmark that reports none.
     """
     by_problem: dict[Any, list[EvalSample]] = {}
     for sample in samples:
@@ -137,7 +139,8 @@ def benchmark_result(
             "stderr": clustered_stderr(per_problem),
         }
         if repeats > 1:
-            entry[f"pass@{repeats}"] = _mean([float(max(p)) for p in per_problem])
+            if benchmark.table == "accuracy":
+                entry[f"pass@{repeats}"] = _mean([float(max(p)) for p in per_problem])
             entry["per_repeat"] = [
                 _mean(
                     [
@@ -183,7 +186,9 @@ def benchmark_result(
         "metrics": metrics,
         "format_rate": _mean(
             [float(_the_score(s).metadata["marker_found"]) for s in samples]
-        ),
+        )
+        if benchmark.format_rate
+        else None,
         "truncation_rate": _mean(
             [float(s.output.stop_reason in TRUNCATED_STOP_REASONS) for s in samples]
         ),
@@ -291,10 +296,31 @@ def _pct(entry: dict[str, Any] | None) -> str:
     return text
 
 
+def _rate(value: float | None) -> str:
+    return "-" if value is None else f"{100 * value:.1f}"
+
+
 def print_table(
     results: list[dict[str, Any]], benchmarks: dict[str, Benchmark], console: Console
 ) -> None:
-    """Print the results table (percentages, ± clustered stderr)."""
+    """Print the results tables (percentages, ± clustered stderr).
+
+    Accuracy benchmarks and win-rate benchmarks have different columns, so each
+    kind (`Benchmark.table`) gets its own table, printed only when the run has
+    benchmarks of that kind: the accuracy table first, then the win-rate table.
+    """
+    accuracy = [r for r in results if benchmarks[r["benchmark"]].table == "accuracy"]
+    winrate = [r for r in results if benchmarks[r["benchmark"]].table == "winrate"]
+    if accuracy:
+        console.print(_accuracy_table(accuracy, benchmarks))
+    if winrate:
+        console.print(_winrate_table(winrate, benchmarks))
+
+
+def _accuracy_table(
+    results: list[dict[str, Any]], benchmarks: dict[str, Benchmark]
+) -> Table:
+    """Accuracy benchmarks: score, strict, lenient, pass@k, format, truncation."""
     repeats = max(
         (r["repeats"] for r in results if r["status"] == "success"), default=1
     )
@@ -337,13 +363,46 @@ def print_table(
             key = f"pass@{result['repeats']}"
             row.append(f"{100 * strict[key]:.2f}" if key in strict else "-")
         row += [
-            f"{100 * result['format_rate']:.1f}",
-            f"{100 * result['truncation_rate']:.1f}",
+            _rate(result["format_rate"]),
+            _rate(result["truncation_rate"]),
             str(result["n_problems"]),
             str(result["repeats"]),
         ]
         table.add_row(*row)
-    console.print(table)
+    return table
+
+
+def _winrate_table(
+    results: list[dict[str, Any]], benchmarks: dict[str, Benchmark]
+) -> Table:
+    """Win-rate benchmarks: score (a copy of the win rate), win and tie rates, format, truncation."""
+    win_key, tie_key = WINRATE_METRICS
+    table = Table(title="Win rates (%, mean ± stderr)")
+    for column in ("Benchmark", "Score", "Win rate", "Tie rate"):
+        table.add_column(column)
+    for column in ("Format", "Truncated", "Problems", "Repeats"):
+        table.add_column(column, justify="right")
+    for result in results:
+        benchmark = benchmarks[result["benchmark"]]
+        if result["status"] != "success":
+            table.add_row(
+                benchmark.name,
+                f"[red]{result['status']}[/red]",
+                *["-"] * 6,
+            )
+            continue
+        metrics = result["metrics"]
+        table.add_row(
+            benchmark.name,
+            _pct(metrics[benchmark.headline]),
+            _pct(metrics[win_key]),
+            _pct(metrics[tie_key]),
+            _rate(result["format_rate"]),
+            _rate(result["truncation_rate"]),
+            str(result["n_problems"]),
+            str(result["repeats"]),
+        )
+    return table
 
 
 def model_dir_name(model_id: str) -> str:

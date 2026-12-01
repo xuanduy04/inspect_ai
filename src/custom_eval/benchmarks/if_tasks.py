@@ -253,6 +253,9 @@ BENCHMARKS = [
         headline_lenient=None,
         label="prompt-level strict acc",
         instruction_level=True,
+        judge=False,
+        table="accuracy",
+        format_rate=True,
     ),
     Benchmark(
         name="ifbench",
@@ -263,5 +266,8 @@ BENCHMARKS = [
         headline_lenient=None,
         label="prompt-level loose acc",
         instruction_level=True,
+        judge=False,
+        table="accuracy",
+        format_rate=True,
     ),
 ]

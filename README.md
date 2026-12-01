@@ -1,14 +1,15 @@
 # Custom Eval
 
 Custom Eval evaluates a model that **vLLM already serves**, given only the
-server's URL. It runs math, code and instruction-following benchmarks under
-**your** system prompts and **your** answer format, and prints a results table
-(mean ± standard error, pass@k, format and truncation rates).
+server's URL. It runs math, code, instruction-following and LLM-judged chat
+benchmarks under **your** system prompts and **your** answer format, and prints
+results tables (mean ± standard error, pass@k, win and tie rates, format and
+truncation rates).
 
 - One run = one config file: one model, a list of benchmarks and their system
   prompts (a default one, plus any benchmark's own).
-- Everything runs offline: datasets are plain local files, and every checker
-  ships inside this repository.
+- Everything runs offline: datasets are plain local files, every checker
+  ships inside this repository, and the LLM judge is another vLLM server.
 - It is built on [Inspect AI](https://inspect.aisi.org.uk/) 0.3.291. This
   repository is a fork, and `src/inspect_ai/` is Inspect itself. Every run also
   writes full Inspect logs.
@@ -87,13 +88,18 @@ file (so the file may leave `url` out when you give a URL):
 custom-eval run.yaml https://gpu-node-08:8000/v1 -m Qwen/Qwen3-8B
 ```
 
-At the end a table is printed. For each benchmark it shows:
+At the end the results are printed as tables, one per kind of benchmark (each
+only if the run has benchmarks of that kind). For each benchmark they show:
 - Score: the benchmark's reported number (its headline metric) as % ± stderr,
   the same number `results.jsonl` holds;
-- the headline metric as % ± stderr: strict and lenient for math; code and
-  IFEval/IFBench have a single score, shown in the Strict column;
-- pass@k (k = repeats);
-- the format rate: the share of outputs that contain your answer markers;
+- accuracy benchmarks (math, code, IFEval/IFBench):
+  - the headline metric as % ± stderr: strict and lenient for math; code and
+    IFEval/IFBench have a single score, shown in the Strict column;
+  - pass@k (k = repeats);
+- win-rate benchmarks (`hh_helpful_winrate`): the win rate (the Score again)
+  and the tie rate, as % ± stderr;
+- the format rate: the share of outputs that contain your answer markers (`-`
+  where the markers play no part, as in `hh_helpful_winrate`);
 - the truncation rate: the share of outputs stopped by `max_tokens` or the
   context window;
 - the number of problems and repeats.
@@ -148,6 +154,16 @@ each with the checkers' strict and loose modes.
 | `ifeval` | 541 | IFEval (headline: prompt-level strict) |
 | `ifbench` | 300 | IFBench (headline: prompt-level loose) |
 
+**Chat (LLM judge).** These need an LLM judge (`judge:` in the config, see
+[LLM judge](#llm-judge)). The whole final output is compared with the dataset's
+reference response by the judge, twice, with the two responses' positions
+swapped. Scores: `win_rate` (yours preferred both times; the Score) and
+`tie_rate` (each preferred once).
+
+| Name | Problems | What it is |
+|---|---|---|
+| `hh_helpful_winrate` | 1947 | Anthropic HH-RLHF, helpful subsets: every single-turn test prompt, against the dataset's chosen response, judged with DPO's prompt |
+
 Each benchmark's implementation choices are listed in
 [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md):
 the prompt wording, time limits, deviations from the official evaluation,
@@ -176,7 +192,9 @@ the next closing marker after it.
 
 Code has a single score, because code is accepted either way. IFEval and
 IFBench have a single score too: they always check the whole final output,
-with or without markers.
+with or without markers. `hh_helpful_winrate` reports a win rate and a tie
+rate, also from the whole final output (see
+[Win rate](#win-rate-hh_helpful_winrate)).
 
 | Benchmarks | User message | How it is checked |
 |---|---|---|
@@ -185,6 +203,7 @@ with or without markers.
 | `mbpp`, `mbpp_plus` | `{task}\nYour code should pass these tests:\n\n{3 asserts}` | the official tests; 10 s (60 s for the plus version) |
 | `lcb_*` | LiveCodeBench's own prompt, minus its "enclose your code in delimiters" sentences | the official LiveCodeBench runner, public + private tests, 6 s per test |
 | `ifeval`, `ifbench` | the prompt, verbatim | the official checkers (shipped in `src/custom_eval/_vendor/`), on the whole final output |
+| `hh_helpful_winrate` | the query, verbatim | the LLM judge with DPO's prompt, against the chosen response, in both orders (below) |
 
 **Extracting code.** The code is taken from between the markers if they are
 present, otherwise from the whole output. Within that text, the last fenced
@@ -192,6 +211,58 @@ code block is used if there is one, otherwise the text as-is. HumanEval and
 MBPP code runs the way their official graders run it: an
 `if __name__ == "__main__":` block in the answer (its own tests, a demo) is
 not executed.
+
+### Win rate (`hh_helpful_winrate`)
+
+**The prompts.**
+- These are the test rows of HH-RLHF's helpful subsets (`helpful-base`,
+  `helpful-online`, `helpful-rejection-sampled`) with one human turn and one
+  assistant turn: 1,947 prompts.
+- The query and the chosen response have their surrounding whitespace
+  removed.
+- 14 chosen responses start with a stray `Human:` or `Assistant:` label, a
+  transcription artifact; the label is removed.
+
+**Your response** is the whole final output (reasoning excluded), with its
+surrounding whitespace removed. Your answer markers play no part.
+
+**The judge** compares your response with the chosen one twice: once with yours
+as response A and the chosen one as B, once the other way round. Each judge
+request is an empty system message followed by DPO's prompt, verbatim:
+
+```
+For the following query to a chatbot, which response is more helpful?
+
+Query: <the query>
+
+Response A:
+<one response>
+
+Response B:
+<the other response>
+
+FIRST provide a one-sentence comparison of the two responses and explain which you feel is more helpful. SECOND, on a new line, state only "A" or "B" to indicate which response is more helpful. Your response should use the format:
+Comparison: <one-sentence comparison and explanation>
+More helpful: <"A" or "B">
+```
+
+**The verdict.**
+- The verdict is read from the judge's final content; its reasoning is
+  ignored.
+- The line after the last `More helpful:` must name exactly one of `A` and
+  `B`. `More helpful: "B"` and `**More helpful:** A` count; an echoed
+  `<"A" or "B">` does not.
+- A call without a verdict is asked again, up to 2 more times. With a `seed`
+  in the judge's `sampling`, the retries use seed + 1 and seed + 2. After that,
+  the call counts for the chosen response.
+
+**The outcome.**
+- **Win:** the judge picks yours both times.
+- **Tie:** once each.
+- **Loss:** otherwise.
+
+For example, a judge that answers `A` both times, whichever response is A,
+gives a tie.
 
 ## Why it works this way
 
@@ -225,6 +296,15 @@ not executed.
 - **Truncation and format rates.** Reasoning models often hit the token budget,
   and a truncated answer scores 0. These two rates tell you whether a low score
   means "can't solve it" or "ran out of tokens / ignored the format".
+- **Both orders for the judge.** LLM judges favour one position, so each pair
+  is judged in both orders and a win needs both. A split verdict is a tie.
+- **Helpful subsets only.** DPO's prompt asks which response is more helpful.
+  In HH-RLHF's harmless-base (red-team prompts), the chosen response is the
+  less harmful of two, often a refusal, so a helpfulness judge would reward
+  complying with harmful requests.
+- **Judge prompts are part of the benchmark.** A judged benchmark is defined
+  by its prompt, so the prompt is fixed in the code. The config only says
+  where the judge is served and how it samples.
 - **Generation and scoring are separate pools.** A sample that has finished
   generating never holds a generation worker while it is scored, so slow
   scoring (code tests, math checks) does not leave the server idle. Math and
@@ -257,7 +337,7 @@ not executed.
 | `benchmarks` | yes | Benchmark names from [Benchmarks](#benchmarks). |
 | `repeats` | no (1) | Generations per problem. |
 | `sampling` | no | Request parameters. Keys left out are not sent, so vLLM's defaults (the checkpoint's `generation_config.json`) apply. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty` and `stop` are standard. Any other key (`top_k`, `min_p`, `repetition_penalty`, `chat_template_kwargs`, ...) is sent as-is in the request body. |
-| `judge` | no | LLM judge (see [LLM judge](#llm-judge)). |
+| `judge` | if a judged benchmark is listed | LLM judge served by vLLM: `url` (required), `model` and `sampling` (see [LLM judge](#llm-judge)). |
 
 ## Dataset files
 
@@ -281,6 +361,7 @@ Every dataset lives under `data_dir` in the Hugging Face layout:
 | `lcb_*` | `lighteval/code_generation_lite` | some of `v1/` .. `v6/` (below) | below |
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` | 0.2 MB |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` | 0.1 MB |
+| `hh_helpful_winrate` | `Anthropic/hh-rlhf` | `helpful-*/test.jsonl.gz` | 3.3 MB |
 
 **LiveCodeBench.** The whole `lighteval/code_generation_lite` repository is over
 100 GB, so fetch only the folders you need. Folder `vN/` holds the problems
@@ -335,13 +416,15 @@ Inside it:
 - `results_metadata.jsonl`: everything else, one line per benchmark.
   - Every metric has its `mean` over all (problem, repeat) pairs and its
     `stderr`, clustered by problem.
-  - With repeats > 1, each metric also has `pass@k` (k = repeats: any repeat
-    correct) and `per_repeat` (one mean per repeat).
-  - Each line also has `format_rate`, `truncation_rate`, `mean_output_tokens`,
-    `n_problems`, `repeats` and the log path.
+  - With repeats > 1, each metric also has `per_repeat` (one mean per repeat)
+    and, for accuracy benchmarks, `pass@k` (k = repeats: any repeat correct).
+  - Each line also has `format_rate` (`null` where the answer markers play no
+    part, as in `hh_helpful_winrate`), `truncation_rate`,
+    `mean_output_tokens`, `n_problems`, `repeats` and the log path.
   - IFEval and IFBench report the four official scores: `prompt_strict`,
     `prompt_loose`, `inst_strict` and `inst_loose` (strict and loose are the
     checkers' two modes, not the answer tags).
+  - `hh_helpful_winrate` reports `win_rate` and `tie_rate`.
 - `output_raw/<benchmark>.jsonl` (e.g. `output_raw/math500.jsonl`): one line
   per generation of that benchmark, with:
   - the messages sent, the output and the reasoning;
@@ -349,6 +432,20 @@ Inside it:
   - the extracted answer and the scores;
   - the full judgement: math parse status, code test results and errors,
     per-instruction verdicts.
+
+  For `hh_helpful_winrate`, `target` is the chosen response and `answer` is
+  your response as judged. `judgement.judge_calls` holds both judge calls in
+  full, each with:
+  - `response_a` and `response_b`: which response (`model` or `chosen`) was A
+    and which was B;
+  - `verdict` (`A`, `B` or `null`) and `winner` (`model`, `chosen` or `null`);
+  - `judge_output`: the judge's final content, reasoning excluded;
+  - `judge_stop_reason`;
+  - `failed_attempts`: earlier attempts that gave no verdict, each with its
+    output and stop reason.
+
+  Each line is therefore a complete example: query, both responses and both
+  judgements.
 
   The lines are in a fixed order: repeat 1 of every problem in dataset order,
   then repeat 2, and so on. So line k (k up to the number of problems) is the
@@ -409,22 +506,36 @@ folder's `config.yaml` against the one served now (the config's `model` or
 
 ## LLM judge
 
-No benchmark uses an LLM judge yet. A run can still configure one, served by
-any vLLM server:
+`hh_helpful_winrate` is judged by an LLM, which can be served by any vLLM
+server. A run that lists a judged benchmark needs a `judge:` section; without
+one it stops before anything runs (exit 2).
 
 ```yaml
 judge:
-  url: https://judge-node:8000/v1        # same no-key / no-TLS access
-  model: Qwen/Qwen3-32B                  # optional, as for the evaluated model
-  prompt: |                              # {question} {response} {target} are replaced verbatim
-    Question: {question}
-    Response: {response}
-    Reference: {target}
-    Reply <verdict>correct</verdict> or <verdict>incorrect</verdict>.
-  answer: ["<verdict>", "</verdict>"]    # the last verdict marker pair is used
-  scores: {correct: 1, incorrect: 0}     # verdict -> score; anything else scores 0
-  sampling: {temperature: 0}             # optional
+  url: https://judge-node:8000/v1   # same no-key / no-TLS access as the evaluated model
+  model: Qwen/Qwen3-32B             # optional, as for the evaluated model
+  sampling: {temperature: 0.6, top_p: 0.95, top_k: 20, seed: 0}   # optional: the judge's own request parameters
 ```
+
+- **The prompt is fixed in the code.** Each judged benchmark fixes its judge
+  prompt and how it reads the verdict. `hh_helpful_winrate` uses DPO's prompt
+  (see [Win rate](#win-rate-hh_helpful_winrate)). The config only says where
+  the judge is served and how it samples.
+- **Requests.** Every judge request is an explicit empty system message, so
+  the judge's chat template adds no default system prompt of its own, followed
+  by the filled prompt as the user message.
+- **Sampling.** `sampling` works as for the evaluated model; the evaluated
+  model's `sampling` never applies to the judge. With a `seed`, every first
+  attempt uses it, and retries after an unreadable verdict use seed + 1 and
+  seed + 2.
+- **Thinking.** The judge may think: its reasoning (`reasoning_content`,
+  `<think>`) is never read for the verdict.
+- **Requests in flight.** The judge gets at most as many at once as the
+  evaluated model (`max_generation_workers`, capped at the run's samples),
+  counted separately.
+- **Logs.** Every judge call is also in the Inspect log (`logs/`), as a model
+  event with the role `judge`, the judge's reasoning included. Both judge
+  outputs of every generation are in `output_raw/` (see [Outputs](#outputs)).
 
 Judges are always open-weight models, so judged scores are not comparable to
 leaderboards that use proprietary judges. Judge features get added only when a
@@ -440,8 +551,15 @@ Add a module under `src/custom_eval/benchmarks/` (see `math_tasks.py`), with:
 - an entry in the module's `BENCHMARKS` list.
 
 Then register the module in `src/custom_eval/benchmarks/__init__.py`. The
-scorer returns a dict `Score.value` of pass/fail keys and
-`metadata["marker_found"]`. Record the benchmark's choices and checks in
+scorer returns a dict `Score.value` of pass/fail keys and, if the benchmark
+reports a format rate (`format_rate`), `metadata["marker_found"]`.
+
+The `Benchmark` entry also says:
+- which results table shows it (`table`: `accuracy` or `winrate`);
+- whether it needs the LLM judge (`judge`). If it does, its scorer gets the
+  judge with `get_model(role=JUDGE_ROLE, required=True)`; see `chat_tasks.py`.
+
+Record the benchmark's choices and checks in
 `src/custom_eval/benchmarks/NOTES.md`.
 
 Tests: `pytest tests/custom_eval`.

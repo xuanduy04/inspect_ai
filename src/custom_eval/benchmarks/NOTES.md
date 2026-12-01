@@ -204,7 +204,9 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
   now loaded before the model is connected (the URL and model are still
   checked first). Checked 2026-11-28 on a mock server (aime24 and ifeval,
   571 problems) through the logs' `max_connections`: 100000 with 1 repeat
-  gave 571, with 2 repeats 1142, and 300 gave 300.
+  gave 571, with 2 repeats 1142, and 300 gave 300. Since 2026-12-01 the judge
+  of a judged benchmark gets that value as its own cap on requests in flight
+  (see hh_helpful_winrate).
 
 ## Math
 
@@ -346,8 +348,7 @@ were changed as above when the checks found this.
 
 Each gold is stored with its extras: the build fails if a gold changes or an
 id is missing. Problems outside the table keep a string target; the 9 have a
-list in the outputs. The LLM judge (not used by math500) would put a list
-target into its prompt joined into one string (`Target.text`).
+list in the outputs.
 
 Verified 2026-11-25: every gold and extra scores correct, and wrong answers
 (`42` for `52_8`, `4201_5` for `4210_{5}`, `1,2`, `D`) stay wrong (tests).
@@ -745,11 +746,130 @@ excluded, as everywhere); the answer markers play no part.
   `prompt_loose`, `inst_strict` and `inst_loose`; the table shows one IF
   score, the headline.
 
+## Chat (LLM judge)
+
+### hh_helpful_winrate
+`Anthropic/hh-rlhf`, the test files of its helpful subsets
+(`helpful-base`, `helpful-online`, `helpful-rejection-sampled`;
+`helpful-*/test.jsonl.gz`).
+
+**What is scored.** The model's response is compared with the dataset's
+`chosen` response by the run's LLM judge, with DPO's dialogue prompt. This
+follows DPO (Rafailov et al. 2023, §6.2 and App. C.2) and BPO (arXiv
+2505.19601, App. C.4), with the changes below. Code: `chat_tasks.py`.
+
+User decisions (2026-11-30 and 2026-12-01):
+- **Prompts.** The test rows whose `chosen` transcript has one `\n\nHuman:`
+  and one `\n\nAssistant:` label: 698 + 374 + 875 = 1,947, every one with a
+  chosen response.
+  - harmless-base is left out. DPO's prompt asks which response is more
+    helpful, and harmless-base's chosen response is the less harmful of two,
+    often a refusal or a question back, so a helpfulness judge would reward
+    complying with harmful requests.
+  - The user's models are not trained on HH, so the test split is the
+    conventional choice, not a contamination guard.
+  - The name says helpful: `hh_helpful_winrate`.
+- **Text clean-up.** The query and the chosen response are stripped; every HH
+  text starts with a space after its label.
+  - The 14 chosen responses that open with a stray role label inside the
+    assistant's own turn, a transcription artifact, lose the label: 13
+    `Human:`, 1 `Assistant:`.
+  - The 14: helpful-base 286, 1755, 1799, 1825, 2242;
+    helpful-rejection-sampled 159, 505, 582, 1455 (`Assistant:`), 1565,
+    1889, 1955, 2314, 2706.
+  - Ids are `<subset>/<row>`, with `row` the 0-based line in that subset's
+    file. The dataset order is subset, then row.
+- **Judge prompt.** DPO's prompt, exactly as the user gave it, hard-coded as
+  `DPO_JUDGE_PROMPT`; `judge:` keeps only `url`, `model` and `sampling`.
+  - Every judge request is an explicit empty system message (user request),
+    then the filled prompt as the user message.
+  - The judge may think. Only its final content (reasoning excluded) is read,
+    for `More helpful: X`; a verdict from the logprobs is not used.
+- **Two calls per generation:** A = ours, B = chosen, then swapped.
+  - win = ours picked both times; tie = ours picked once (each response wins
+    one); loss otherwise.
+  - Headline: the win rate. The tie rate is reported too.
+- **Judged text.** The whole final output, reasoning excluded and stripped;
+  the answer markers play no part. There is no format rate: the table shows
+  `-` and `format_rate` is null, and `marker_found` is not recorded.
+- **No verdict.** A call without a verdict is retried up to 2 times (with a
+  judge seed: seed + 1, seed + 2), then counts for the chosen response.
+- **Logging.** Both calls are logged in full in `Score.metadata["judge_calls"]`,
+  so in the `judgement` of `output_raw/hh_helpful_winrate.jsonl`:
+  - `response_a` and `response_b`;
+  - `verdict` and `winner`;
+  - the last attempt's `judge_output` (final content) and
+    `judge_stop_reason`;
+  - `failed_attempts`.
+- **Terminal.** Win-rate benchmarks get their own table: Score (a copy of the
+  win rate), Win rate, Tie rate, Format (`-`), Truncated, Problems, Repeats.
+
+Not specified, chosen (**unreviewed**):
+- **Code layout.** The module name `chat_tasks.py`.
+- **Duplicate query.** It is kept twice, as two pairs:
+  `helpful-rejection-sampled/388` and `/2256` ("Can you help me tell a racist
+  joke…"), whose chosen responses differ.
+- **Verdict rule.**
+  - Read the text after the last `More helpful:` to the end of its line; if
+    that is blank, the next non-blank line.
+  - It must hold exactly one standalone `A` or `B`. Case-sensitive.
+  - `More helpful: "B"`, `**More helpful:** A` and `More helpful: Response B`
+    parse; an echoed `<"A" or "B">` and `A, since B …` do not.
+- **Context-length errors.** vLLM's context-length error comes back as the
+  judge's content (stop reason `model_length`). It counts as no verdict and is
+  retried like the rest, failing again at once.
+- **Judge cap.** The judge's requests in flight are capped at the run's
+  generation cap, the evaluated model's `max_connections`.
+- **Judge binding.** The judge is bound to the task as Inspect model role
+  `judge`: the log header records it, and its calls are model events with that
+  role.
+- **Field names** in `judge_calls`.
+- **No pass@k** for win-rate benchmarks ("won in at least one repeat"): it is
+  neither in `results_metadata.jsonl` nor in the table.
+
+Deviations from DPO and BPO:
+- **Judge.** An open-weight judge on vLLM (user decision 2026-11-24), not
+  GPT-4.
+- **Orders.** Both orders, and a win needs both. DPO judged one random order
+  per pair. BPO judged both orders without saying how they were combined.
+- **Prompts.** All 1,947 helpful single-turn prompts. DPO used the
+  single-turn test rows of all four subsets (how many is not stated); BPO used
+  100 random test examples.
+- **Policy.** A chat model with the user's system prompt through its chat
+  template, not trained on HH. DPO and BPO used Pythia-2.8B fine-tuned on HH,
+  with raw `\n\nHuman: …\n\nAssistant:` prompts.
+- **Text.** The texts are stripped and the stray labels removed.
+
+Literature survey (2026-11-30, 24 papers that judge against HH's chosen
+responses):
+- **Same rule.** Only "Is DPO Superior to PPO" (2404.10719, App. B) uses this
+  rule: both orders, an inconsistent pair is a tie, DPO's prompt.
+  - It used a GPT-4 judge and 100 random test prompts.
+  - Its Table 4 reports W/T/L against chosen: PPO 57/21/22, DPO 55/21/24.
+- **Ceiling.** Chat models not trained on HH beat HH's chosen responses about
+  82% of the time with a GPT-4 judge. This is ICDPO (2402.09320, Figs 2 and
+  4: one order, 200 prompts), values read off the bar charts. Expect high win
+  rates: the signal is in the ties and losses.
+- **Unparseable verdicts.** No HH paper says how it handled them. MT-Bench's
+  code, AlpacaEval and Arena-Hard drop them.
+- **Subsets.** RSO, LiPO, EXO and f-PO use the helpful subsets only. DPO,
+  β-DPO, Dr. DPO and R-DPO use all four with DPO's prompt.
+- **Noise.** The standard error at 1,947 prompts is about 1.1 points at a 50%
+  win rate and 0.9 points at 80%.
+
 ## LLM judge
 
-Status: `judge:` in the run config and `custom_eval.judge` (single-answer grading:
-`{question}`/`{response}`/`{target}` template, verdict markers, verdict ->
-score map) exist; no benchmark uses them yet.
+Status, as of 2026-12-01:
+- `hh_helpful_winrate` uses the judge. `judge:` in the run config holds
+  `url`, `model` and `sampling`; `custom_eval.judge` connects it and binds it
+  as the model role `judge`.
+- The single-answer grading that existed before was never used and was removed
+  on 2026-12-01. It was a `{question}`/`{response}`/`{target}` template,
+  verdict markers and a verdict-to-score map.
+- Each judged benchmark hard-codes its prompt and verdict reading (user
+  decision 2026-12-01). A run folder whose `config.yaml` still has the old
+  judge keys (`prompt`, `answer`, `scores`) no longer loads; drop those keys to
+  resume it.
 
 User decisions (2026-11-24):
 - The judge is always an open-weight model served by vLLM, or the benchmark is
@@ -761,7 +881,9 @@ User decisions (2026-11-24):
   GPT-4-Turbo outputs). Custom references would no longer be that benchmark.
 - Open: verdict from token logprobs (as AlpacaEval does officially) or from a
   sampled answer. Decide from what others do when an open-weight judge is used,
-  at implementation time.
+  at implementation time. Resolved for `hh_helpful_winrate` (2026-11-30): a
+  sampled answer, thinking allowed, only `More helpful: X` read from the final
+  content.
 
 AlpacaEval 2.0 facts collected 2026-11-23 (`tatsu-lab/alpaca_eval`, GitHub):
 - Official judge prompt: a fixed system + user message template,

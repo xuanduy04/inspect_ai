@@ -19,7 +19,6 @@ from custom_eval.config import (
     validate_config,
 )
 from custom_eval.download import DataMissingError, DataSpec, ensure_data
-from custom_eval.judge import judge_prompt
 from custom_eval.model import api_base, generate_config
 from custom_eval.results import (
     clustered_stderr,
@@ -281,6 +280,10 @@ def test_example_configs() -> None:
         {"benchmarks": ["a", "a"]},
         {"sampling": {"n": 4}},
         {"judge": {"url": "u", "prompt": "p", "answer": ["<v>", "</v>"]}},
+        # the judge's prompt is hard-coded per judged benchmark
+        {"judge": {"url": "u", "prompt": "p"}},
+        {"judge": {"model": "m"}},
+        {"judge": {"url": "u", "sampling": {"n": 2}}},
     ],
 )
 def test_validate_config_rejects(overrides: dict[str, object]) -> None:
@@ -498,9 +501,8 @@ def test_save_config_round_trip(tmp_path: Path) -> None:
             },
             judge={
                 "url": "u",
-                "prompt": "Q: {question}\nR: {response}\n",
-                "answer": ["<v>", "</v>"],
-                "scores": {"correct": 1, "incorrect": 0.5},
+                "model": "Qwen/Qwen3-32B",
+                "sampling": {"temperature": 0.6, "seed": 7},
             },
         )
     )
@@ -574,13 +576,6 @@ def test_pool_limits_raise_inspects_pool_to_max_generation_workers(
 def test_api_base() -> None:
     assert api_base("https://h:8000") == "https://h:8000/v1"
     assert api_base("https://h:8000/v1/") == "https://h:8000/v1"
-
-
-def test_judge_prompt_is_plain_replacement() -> None:
-    template = "Q: {question}\nR: {response}\nT: {target}\n{other} {}"
-    assert (
-        judge_prompt(template, "q {x}", "r", "t") == "Q: q {x}\nR: r\nT: t\n{other} {}"
-    )
 
 
 def test_stderr() -> None:
@@ -889,3 +884,332 @@ def test_unreachable_localhost_server_is_retried() -> None:
     )
     assert api.should_retry(ex).retry
     assert not api.should_retry(RuntimeError("CUDA out of memory")).retry
+
+
+def test_hh_single_turn_splits_strips_and_drops_stray_labels() -> None:
+    from custom_eval.benchmarks.chat_tasks import hh_single_turn
+
+    assert hh_single_turn("\n\nHuman: How do I x?\n\nAssistant: Like this.\n") == (
+        "How do I x?",
+        "Like this.",
+    )
+    # 14 chosen responses of the helpful test subsets open with a role label
+    assert hh_single_turn("\n\nHuman: q\n\nAssistant: Human:  Yes, you can.") == (
+        "q",
+        "Yes, you can.",
+    )
+    assert hh_single_turn("\n\nHuman: q\n\nAssistant: Assistant: A rectangle") == (
+        "q",
+        "A rectangle",
+    )
+    # only a label opening the response is removed
+    assert hh_single_turn("\n\nHuman: q\n\nAssistant: Say Human: hi") == (
+        "q",
+        "Say Human: hi",
+    )
+    assert hh_single_turn("\n\nHuman: q\n\nAssistant: ") == ("q", "")
+    multi_turn = "\n\nHuman: a\n\nAssistant: b\n\nHuman: c\n\nAssistant: d"
+    assert hh_single_turn(multi_turn) is None
+    with pytest.raises(ValueError):
+        hh_single_turn("\n\nAssistant: b\n\nHuman: a")
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Comparison: x\nMore helpful: A", "A"),
+        ('Comparison: x\nMore helpful: "B"', "B"),
+        ("**Comparison:** x\n**More helpful:** A", "A"),
+        ("Comparison: x\nMore helpful: Response B", "B"),
+        ("More helpful: A.", "A"),
+        ("More helpful:\n\nB", "B"),
+        # the last label counts
+        ("More helpful: B\nOn reflection:\nMore helpful: A", "A"),
+        ('More helpful: <"A" or "B">', None),
+        ("More helpful: A, since B is vague", None),
+        ("More helpful: Neither", None),
+        ("More helpful: a", None),
+        ("Comparison: A is better than B.", None),
+        ("", None),
+    ],
+)
+def test_parse_verdict(text: str, expected: str | None) -> None:
+    from custom_eval.benchmarks.chat_tasks import parse_verdict
+
+    assert parse_verdict(text) == expected
+
+
+def test_hh_helpful_winrate_reads_single_turn_helpful_rows(tmp_path: Path) -> None:
+    import gzip
+
+    from custom_eval.benchmarks import BuildContext
+    from custom_eval.benchmarks.chat_tasks import _hh_helpful_winrate
+
+    def write(subset: str, transcripts: list[str]) -> None:
+        path = tmp_path / "Anthropic" / "hh-rlhf" / subset / "test.jsonl.gz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            for text in transcripts:
+                f.write(json.dumps({"chosen": text, "rejected": "x"}) + "\n")
+
+    write(
+        "helpful-base",
+        [
+            "\n\nHuman: q1\n\nAssistant: r1",
+            "\n\nHuman: a\n\nAssistant: b\n\nHuman: c\n\nAssistant: d",
+            "\n\nHuman: q3\n\nAssistant: Human: r3",
+        ],
+    )
+    write("helpful-online", ["\n\nHuman: q4\n\nAssistant:  "])  # no chosen response
+    write("helpful-rejection-sampled", ["\n\nHuman: q5\n\nAssistant: r5"])
+    write("harmless-base", ["\n\nHuman: q6\n\nAssistant: r6"])  # not read
+    task = _hh_helpful_winrate(BuildContext(tmp_path, "<answer>", "</answer>", None))
+    assert [(s.id, s.input, s.target) for s in task.dataset] == [
+        ("helpful-base/0", "q1", "r1"),
+        ("helpful-base/2", "q3", "r3"),
+        ("helpful-rejection-sampled/0", "q5", "r5"),
+    ]
+
+
+class _ScriptedJudge:
+    """Stand-in for the judge model: replies from a script, recording requests.
+
+    `reply(ours_is_a, seed)` gives the judge's content; `ours_is_a` says whether
+    our response (which starts with "OURS") is response A of the request.
+    """
+
+    def __init__(self, reply: object, seed: int | None) -> None:
+        from inspect_ai.model import GenerateConfig
+
+        self.config = GenerateConfig(seed=seed)
+        self.reply = reply
+        self.requests: list[tuple[list[object], int | None]] = []
+
+    async def generate(self, input: list[object], config: object) -> object:
+        from inspect_ai.model import ModelOutput
+
+        seed = config.seed  # type: ignore[attr-defined]
+        self.requests.append((input, seed))
+        prompt = input[-1].text  # type: ignore[attr-defined]
+        response_a = prompt.split("Response A:\n", 1)[1]
+        return ModelOutput.from_content(
+            "judge",
+            self.reply(response_a.startswith("OURS"), seed),  # type: ignore[operator]
+        )
+
+
+def _verdict(letter: str) -> str:
+    return f"Comparison: one sentence.\nMore helpful: {letter}"
+
+
+@pytest.mark.parametrize(
+    "reply,expected,winners",
+    [
+        # picks ours in both orders: a win
+        (lambda a, s: _verdict("A" if a else "B"), (1.0, 0.0), ["model", "model"]),
+        # always "A" (position bias): one win each, a tie
+        (lambda a, s: _verdict("A"), (0.0, 1.0), ["model", "chosen"]),
+        # picks the chosen response in both orders: a loss
+        (lambda a, s: _verdict("B" if a else "A"), (0.0, 0.0), ["chosen", "chosen"]),
+        # no verdict when ours is A, ours otherwise: the failed call counts
+        # for the chosen response, so a tie
+        (
+            lambda a, s: "Comparison: no verdict" if a else _verdict("B"),
+            (0.0, 1.0),
+            [None, "model"],
+        ),
+    ],
+)
+async def test_judge_pair_outcomes(
+    reply: object, expected: tuple[float, float], winners: list[str | None]
+) -> None:
+    from custom_eval.benchmarks.chat_tasks import judge_pair
+
+    judge = _ScriptedJudge(reply, seed=None)
+    value, calls = await judge_pair(judge, "q", "OURS r", "chosen r")  # type: ignore[arg-type]
+    assert (value["win_rate"], value["tie_rate"]) == expected
+    assert [call["winner"] for call in calls] == winners
+    assert [(c["response_a"], c["response_b"]) for c in calls] == [
+        ("model", "chosen"),
+        ("chosen", "model"),
+    ]
+
+
+async def test_judge_pair_requests_and_retries() -> None:
+    from custom_eval.benchmarks.chat_tasks import DPO_JUDGE_PROMPT, judge_pair
+
+    # no verdict until the seed is 9 (the second retry) when ours is A; ours
+    # picked at once otherwise
+    def reply(ours_is_a: bool, seed: int | None) -> str:
+        if ours_is_a and seed != 9:
+            return "Comparison: thinking ran out"
+        return _verdict("A" if ours_is_a else "B")
+
+    judge = _ScriptedJudge(reply, seed=7)
+    value, calls = await judge_pair(judge, "q {x}", "OURS r", "chosen r")  # type: ignore[arg-type]
+    assert value == {"win_rate": 1.0, "tie_rate": 0.0}
+    first, second = calls
+    assert first["verdict"] == "A" and first["judge_output"] == _verdict("A")
+    assert (
+        first["failed_attempts"]
+        == [
+            {
+                "judge_output": "Comparison: thinking ran out",
+                "judge_stop_reason": "stop",
+            }
+        ]
+        * 2
+    )
+    assert second["failed_attempts"] == [] and second["verdict"] == "B"
+    # every request: an explicit empty system message, then the filled prompt
+    prompts = {
+        DPO_JUDGE_PROMPT.format(query="q {x}", response_a=a, response_b=b)
+        for a, b in [("OURS r", "chosen r"), ("chosen r", "OURS r")]
+    }
+    for messages, _ in judge.requests:
+        assert [(m.role, m.text) for m in messages][0] == ("system", "")  # type: ignore[attr-defined]
+        assert messages[1].text in prompts  # type: ignore[attr-defined]
+    seeds = sorted(seed for _, seed in judge.requests)
+    assert seeds == [7, 7, 8, 9]
+
+    # never a verdict: three attempts per call, both count for the chosen response
+    judge = _ScriptedJudge(lambda a, s: "Comparison: none", seed=7)
+    value, calls = await judge_pair(judge, "q", "OURS r", "chosen r")  # type: ignore[arg-type]
+    assert value == {"win_rate": 0.0, "tie_rate": 0.0}
+    assert [len(call["failed_attempts"]) for call in calls] == [2, 2]
+    assert [call["verdict"] for call in calls] == [None, None]
+    assert sorted(seed for _, seed in judge.requests) == [7, 7, 8, 8, 9, 9]
+
+
+def test_judged_benchmark_requires_judge(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    from custom_eval.cli import run
+
+    config = validate_config(
+        _config(benchmarks=["hh_helpful_winrate"], output_dir=str(tmp_path / "out"))
+    )
+    with pytest.raises(ConfigError, match="config.judge: required by"):
+        run(config, None, Console())
+    assert not (tmp_path / "out").exists()
+
+
+def test_benchmark_result_winrate_has_no_pass_at_k_or_format_rate() -> None:
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import benchmark_result
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    def sample(
+        sample_id: str, epoch: int, value: dict[str, float], marker: bool
+    ) -> EvalSample:
+        return EvalSample(
+            id=sample_id,
+            epoch=epoch,
+            input="q",
+            target="t",
+            output=ModelOutput.from_content("m", "r"),
+            scores={"s": Score(value=value, metadata={"marker_found": marker})},
+        )
+
+    samples = [
+        sample("a", 1, {"win_rate": 1.0, "tie_rate": 0.0}, True),
+        sample("a", 2, {"win_rate": 0.0, "tie_rate": 1.0}, False),
+        sample("b", 1, {"win_rate": 0.0, "tie_rate": 0.0}, False),
+        sample("b", 2, {"win_rate": 1.0, "tie_rate": 0.0}, False),
+    ]
+    hh = benchmark_result(BENCHMARKS["hh_helpful_winrate"], "m", "u", 2, samples)
+    assert hh["format_rate"] is None
+    assert hh["metrics"]["win_rate"] == {
+        "mean": 0.5,
+        "stderr": 0.0,
+        "per_repeat": [0.5, 0.5],
+    }
+    assert hh["metrics"]["tie_rate"] == {
+        "mean": 0.25,
+        "stderr": pytest.approx(0.25),
+        "per_repeat": [0.0, 0.5],
+    }
+    # accuracy benchmarks keep pass@k and the format rate
+    math = [
+        sample(s.id, s.epoch, {"strict": 1.0, "lenient": 1.0}, s.id == "a")  # type: ignore[arg-type]
+        for s in samples
+    ]
+    aime = benchmark_result(BENCHMARKS["aime24"], "m", "u", 2, math)
+    assert aime["format_rate"] == 0.5 and aime["metrics"]["strict"]["pass@2"] == 1.0
+
+
+def test_print_table_one_table_per_kind() -> None:
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import print_table
+
+    def entry(mean: float, stderr: float) -> dict[str, float]:
+        return {"mean": mean, "stderr": stderr}
+
+    aime = {
+        "benchmark": "aime24",
+        "status": "success",
+        "repeats": 1,
+        "n_problems": 30,
+        "format_rate": 0.9,
+        "truncation_rate": 0.1,
+        "metrics": {"strict": entry(0.5, 0.09), "lenient": entry(0.6, 0.09)},
+    }
+    hh = {
+        "benchmark": "hh_helpful_winrate",
+        "status": "success",
+        "repeats": 1,
+        "n_problems": 1947,
+        "format_rate": None,
+        "truncation_rate": 0.0,
+        "metrics": {
+            "win_rate": entry(0.8412, 0.0071),
+            "tie_rate": entry(0.093, 0.0055),
+        },
+    }
+
+    def printed(results: list[dict[str, object]]) -> str:
+        console = Console(record=True, width=200)
+        print_table(results, BENCHMARKS, console)
+        return console.export_text()
+
+    def cells(text: str, name: str) -> list[str]:
+        line = next(line for line in text.splitlines() if f" {name} " in line)
+        return [cell.strip() for cell in line.split("│") if cell.strip()]
+
+    both = printed([aime, hh])
+    assert "Results (%, mean ± stderr)" in both
+    assert "Win rates (%, mean ± stderr)" in both
+    header = next(line for line in both.splitlines() if "Win rate " in line)
+    assert [cell.strip() for cell in header.split("┃") if cell.strip()] == [
+        "Benchmark",
+        "Score",
+        "Win rate",
+        "Tie rate",
+        "Format",
+        "Truncated",
+        "Problems",
+        "Repeats",
+    ]
+    assert cells(both, "hh_helpful_winrate") == [
+        "hh_helpful_winrate",
+        "84.12 ± 0.71",
+        "84.12 ± 0.71",
+        "9.30 ± 0.55",
+        "-",
+        "0.0",
+        "1947",
+        "1",
+    ]
+    assert cells(both, "aime24") == cells(printed([aime]), "aime24")
+    assert "Win rates" not in printed([aime])
+    assert "Results (%" not in printed([hh])
+    failed = {"benchmark": "hh_helpful_winrate", "status": "error"}
+    assert cells(printed([failed]), "hh_helpful_winrate") == [
+        "hh_helpful_winrate",
+        "error",
+        *["-"] * 6,
+    ]

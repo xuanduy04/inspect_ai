@@ -359,6 +359,9 @@ def _code_benchmark(
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        judge=False,
+        table="accuracy",
+        format_rate=True,
     )
 
 
@@ -376,6 +379,9 @@ BENCHMARKS = [
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        judge=False,
+        table="accuracy",
+        format_rate=True,
     ),
     Benchmark(
         name="mbpp",
@@ -386,6 +392,9 @@ BENCHMARKS = [
         headline_lenient=None,
         label="pass@1",
         instruction_level=False,
+        judge=False,
+        table="accuracy",
+        format_rate=True,
     ),
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),
     _code_benchmark("mbpp_plus", (MBPP_PLUS,), _mbpp_plus),
