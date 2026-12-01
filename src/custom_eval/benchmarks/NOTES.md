@@ -904,6 +904,45 @@ responses):
 - **Noise.** The standard error at 1,947 prompts is about 1.1 points at a 50%
   win rate and 0.9 points at 80%.
 
+Verified 2026-12-01, on the code merged with main's per-benchmark answer
+formats, through the CLI on mock servers.
+- **Setup.** The real `helpful-*/test.jsonl.gz` files, 2 repeats, seed 5, and
+  judge `sampling: {temperature: 0.6, seed: 7}`.
+  - The mock judge was scripted per query: it picks ours, always "A", or the
+    chosen response; gives a quoted or bold verdict; puts a decoy verdict in
+    `<think>` or `reasoning_content`; gives no verdict until the first retry,
+    or never; returns vLLM's context-length 400; is cut off by `max_tokens`;
+    or gives a verdict only when ours is B.
+  - The mock policy's replies had reasoning, an inline `<think>`, surrounding
+    whitespace or `max_tokens` truncation.
+- **Requests.**
+  - 3,894 policy requests (1,947 × 2): each [system, user], with the system
+    prompt verbatim, the stripped query, and seeds 5 and 6.
+  - 13,520 judge requests: each [system `""`, DPO's prompt filled in the
+    right A/B order], carrying only the judge's temperature and seed. The
+    retries carried seeds 8 and 9.
+- **Outputs.**
+  - Every `output_raw` line's `target` equals an independent parse of the
+    files: single-turn, stripped, stray labels removed.
+  - Every line holds the scripted verdicts, winners, judge outputs (with the
+    `<think>` decoys removed), stop reasons (`model_length`, `max_tokens`) and
+    failed attempts.
+  - `results.jsonl`, `results_metadata.jsonl` and the terminal row equal a
+    recomputation from `output_raw`: win 45.92 ± 1.13, tie 17.72 ± 0.87, no
+    pass@k, `format_rate` null, Format `-`.
+  - The `.eval` log holds 13,520 judge model events (role `judge`), one per
+    request.
+- **Resume.**
+  - Resuming the finished run sent no request.
+  - A run killed with `kill -9` after 3,894 policy and 5,024 judge requests
+    resumed with 3,156 policy requests (the samples not yet scored). Its
+    `output_raw` is byte-identical to the uninterrupted run's.
+- **Config errors.** Without `judge:`, or with the old judge key `prompt`,
+  the CLI exits 2 before any request or run folder.
+- **Mixed run.** aime24 + hh_helpful_winrate printed the accuracy table, then
+  the win-rate table. Its aime24 results equal an aime24-only run's, and that
+  run's accuracy table equals main's code's, character for character.
+
 ## LLM judge
 
 Status, as of 2026-12-01:
