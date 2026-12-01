@@ -21,26 +21,23 @@ class BuildContext:
 
     Attributes:
         data_dir: Root data directory (Hub layout).
-        answer_open: Opening answer marker.
-        answer_close: Closing answer marker.
         judge: LLM judge config, if the run has one.
     """
 
     data_dir: Path
-    answer_open: str
-    answer_close: str
     judge: JudgeConfig | None
 
 
 @dataclass(frozen=True)
 class Benchmark:
-    """A benchmark of the suite.
+    r"""A benchmark of the suite.
 
     The task's scorer must return a dict `Score.value` holding every key in
-    `metrics` (each 0.0 or 1.0 per sample). With `format_rate`,
-    `Score.metadata["marker_found"]` says whether the answer markers were found
-    in the final output. With `instruction_level`, `Score.metadata` also holds,
-    for each check `c` in (`strict`, `loose`), the list `f"follow_{c}"` of
+    `metrics` (each 0.0 or 1.0 per sample). With `has_format`,
+    `Score.metadata["format_followed"]` records whether the final output has
+    the benchmark's answer format (math: a `\boxed{}`; code: a fenced code
+    block). With `instruction_level`, `Score.metadata` also holds, for each
+    check `c` in (`strict`, `loose`), the list `f"follow_{c}"` of
     per-instruction verdicts.
 
     Attributes:
@@ -56,13 +53,13 @@ class Benchmark:
             (None when the benchmark has a single extraction, e.g. code).
         label: What the headline measures, for the accuracy table.
         instruction_level: Whether instruction-level accuracies are reported.
+        has_format: Whether the benchmark has an answer format, so a format
+            rate (False: the format rate is reported as not applicable).
         judge: Whether the benchmark needs the run's LLM judge (`judge:` in the
             config), which its scorer gets as the model role
             `custom_eval.judge.JUDGE_ROLE`.
         table: Terminal table showing the benchmark: `accuracy` (strict,
             lenient, pass@k) or `winrate` (win and tie rates vs a reference).
-        format_rate: Whether the format rate (share of outputs holding the
-            answer markers) is reported.
     """
 
     name: str
@@ -73,9 +70,9 @@ class Benchmark:
     headline_lenient: str | None
     label: str
     instruction_level: bool
+    has_format: bool
     judge: bool
     table: Literal["accuracy", "winrate"]
-    format_rate: bool
 
 
 def score_metrics(keys: tuple[str, ...]) -> list[Metric | dict[str, list[Metric]]]:

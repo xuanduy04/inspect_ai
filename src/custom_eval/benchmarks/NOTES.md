@@ -20,15 +20,30 @@ Rules for agents:
 Definitions are in `README.md` ("How answers are scored"). Choices behind them,
 **unreviewed** unless a user decision is noted:
 
-- Answer extraction: the text between the *last* opening marker and the next
-  closing marker; bracket-balanced when the markers are `{`/`}`-style (so
-  `\boxed{\frac{1}{2}}` works); an empty closing marker takes the rest of the
-  output; an unterminated last marker means no answer.
+- Answer formats. User decision (2026-12-01): the `answer` config key (the
+  run's `[open, close]` answer markers) is deprecated, since only math used
+  it in its score. Each kind of benchmark now reads one fixed format: math the
+  last `\boxed{}` (braces balanced, so `\boxed{\frac{1}{2}}` works; an
+  unterminated last `\boxed{` means no answer), code the last fenced code
+  block, IFEval/IFBench the whole final output. Not specified, chosen
+  (**unreviewed**): "deprecated" means a config may still hold `answer`, with
+  any value; it is ignored, a warning is printed, and `--resume` no longer
+  compares it.
+- Format rate. User decision (2026-12-01): math counts outputs with a
+  `\boxed{}` (the ones `strict` reads); code counts outputs with
+  "2 ```` ``` ```` brackets"; IFEval/IFBench have none, shown as `-` in the
+  table like their lenient column (`null` in `results_metadata.jsonl`). Not
+  specified, chosen (**unreviewed**): code's two fences are two *lines*
+  containing ```` ``` ````, the fences the code extraction uses, so the rate
+  counts exactly the outputs whose code is taken from a fenced block (a single
+  line holding two ```` ``` ```` does not count). Code keeps its single
+  `pass` score: the user left a code lenient score open.
 - Reasoning (`reasoning_content`, `<think>`) is never judged; only the final
   output is.
-- Code extraction (all code benchmarks): text between the markers if present,
-  else the whole output; within it, the last fenced block (LiveCodeBench's
-  `extract_code` rule), else the text as-is. Measured 2026-11-25 on real
+- Code extraction (all code benchmarks): the last fenced block of the final
+  output (LiveCodeBench's `extract_code` rule), else the whole output as-is.
+  Until 2026-12-01 the text between the run's answer markers, when present,
+  was searched instead of the whole output. Measured 2026-11-25 on real
   chat outputs (see Code): a model that follows its solution with a usage
   example in another fenced block gets the example graded. That was 150 of
   328 HumanEval outputs of two Nemotron-4B fine-tunes and 667 of 4,056 MBPP+
@@ -134,6 +149,9 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
   `benchmark_system_prompts` maps a benchmark's name, exactly as written in
   `benchmarks`, to its prompt, and any other key is refused; the four
   example configs are merged into `config.yaml` and `mistral_config.yaml`.
+  User decision (2026-12-01): `mistral_config.yaml` is removed. With the
+  answer-format change (see Answer formats) it got the same prompts as
+  `config.yaml`, so the two files differed only in their names.
   Not specified, chosen: a `benchmark_system_prompts` value may be `null`
   (no system message), as `default_system_prompt` may; both keys must be
   unchanged to resume; the merged configs list the general benchmarks, then
@@ -225,6 +243,19 @@ and intervals structurally. Sending parsed targets to the workers (the
 2026-11-24 pool change, fixed the same day) scored 12 MATH-500 gold answers
 and HMMT Feb 2025 #10 wrong against themselves (`(-2,1)`, `3 \pm 2 \sqrt{2}`,
 `x \in [-2,7]`, two roots).
+
+Strict and lenient. User decision (2026-12-01): `strict` reads the last
+`\boxed{}` (before, the run's answer markers); `lenient` is unchanged: the
+`\boxed{}` answer if there is one, else Inspect's default extraction ("answer
+is ...", last number) over the whole final output. The records below that
+say "in the markers" used the markers configured then; the MathArena
+comparison already used `\boxed{` `}`, i.e. today's rule. Checked 2026-12-01
+on the real scorer (target 2): `\boxed{2}` scores 1/1 (strict/lenient),
+prose "The answer is 2." 0/1, `<answer>2</answer>` 0/1, `\boxed{2}` then
+`\boxed{3}` 0/0, an unterminated `\boxed{2` 0/1. The first four, as aime24
+outputs through the CLI on a mock server, gave strict 25.00, lenient 75.00
+and format 50.0 in the table, with the math system prompt of
+`examples/custom_eval/config.yaml` sent verbatim.
 
 Verified 2026-11-24, all 8 math benchmarks (783 problems): every gold answer
 scores 1 strict and lenient in the markers (also as `$gold$` or
@@ -409,6 +440,15 @@ They were graded with EvalPlus 0.3.1 (PyPI) on the official releases. Chat
 outputs were cleaned with `evalplus.sanitize`, as EvalPlus does for chat
 models, and a plus pass needs both the base and the extra inputs to pass. A
 fresh EvalPlus run reproduces all 328 published verdicts.
+
+Since 2026-12-01 (see Suite-wide) the code comes from the whole final output
+and the format rate counts fenced code blocks. Records below that mention
+markers used the answer markers configured then. Checked 2026-12-01 through
+the CLI on a mock server (humaneval, 3 problems): a fenced correct function
+passes (format yes), a bare correct function passes (format no), a fenced
+wrong function after prose fails (format yes); the table showed pass 66.67
+and format 66.7, with the code system prompt of
+`examples/custom_eval/config.yaml` sent verbatim.
 
 ### humaneval
 `openai/openai_humaneval`, 164. Prompt `Complete the following Python
@@ -680,13 +720,19 @@ reseeded checker RNG, NLTK data shipped). Checks run in score worker
 processes; each process prepares the NLTK data and the checker RNG itself, so
 verdicts do not depend on which worker checks. `None` kwargs are dropped, as the
 official evaluation does. The whole final output is checked (reasoning
-excluded, as everywhere); the answer markers play no part.
+excluded, as everywhere). There is no answer format.
 - User decision (2026-11-28): IF benchmarks always check the whole output.
   The two extractions they had before (`strict`: the text between the
   markers, no markers failing every instruction; `lenient`: that text if
   present, else the whole output) were never the user's choice; they are
-  removed, with their `strict_*`/`lenient_*` keys. `marker_found` is still
-  recorded, for the format rate only (**unreviewed**).
+  removed, with their `strict_*`/`lenient_*` keys.
+- User decision (2026-12-01): no format rate. The format rate is not
+  applicable (`-` in the table, like the lenient column; `null` in
+  `results_metadata.jsonl`), and no format verdict is recorded per sample.
+  Before, `marker_found` (the run's answer markers present) was recorded for
+  it. Checked 2026-12-01 through the CLI on a mock server (ifeval, 2
+  problems): the Format column showed `-`, with the default system prompt of
+  `examples/custom_eval/config.yaml` sent verbatim.
 - Headline: IFBench prompt-level loose (from the handoff); IFEval prompt-level
   strict (**unreviewed**).
 - Dataset quirk: in `google/IFEval`, key 2785 asks for "at least one
@@ -789,9 +835,10 @@ User decisions (2026-11-30 and 2026-12-01):
   - win = ours picked both times; tie = ours picked once (each response wins
     one); loss otherwise.
   - Headline: the win rate. The tie rate is reported too.
-- **Judged text.** The whole final output, reasoning excluded and stripped;
-  the answer markers play no part. There is no format rate: the table shows
-  `-` and `format_rate` is null, and `marker_found` is not recorded.
+- **Judged text.** The whole final output, reasoning excluded and stripped.
+  There is no answer format (`has_format=False`, like IFEval/IFBench): the
+  table shows `-`, `format_rate` is null, and no `format_followed` is
+  recorded.
 - **No verdict.** A call without a verdict is retried up to 2 times (with a
   judge seed: seed + 1, seed + 2), then counts for the chosen response.
 - **Logging.** Both calls are logged in full in `Score.metadata["judge_calls"]`,

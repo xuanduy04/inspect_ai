@@ -46,7 +46,6 @@ RESUME_KEYS = (
     "model",
     "default_system_prompt",
     "benchmark_system_prompts",
-    "answer",
     "benchmarks",
     "repeats",
     "sampling",
@@ -123,6 +122,14 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     data_dir = Path(config["data_dir"])
     ensure_data([spec for b in benchmarks for spec in b.data], data_dir)
 
+    if "answer" in config:
+        console.print(
+            "[yellow]Warning:[/yellow] config.answer is deprecated and ignored: "
+            "math reads the last \\boxed{}, code the last fenced code block, and "
+            "IFEval/IFBench the whole final output",
+            highlight=False,
+        )
+
     url = config["url"]
     model_id = resolve_model_id(url, config["model"] if "model" in config else None)
     # the served model is part of the run, also when the config names none
@@ -137,13 +144,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     )
 
     judge = config["judge"] if "judge" in config else None
-    answer_open, answer_close = config["answer"]
-    ctx = BuildContext(
-        data_dir=data_dir,
-        answer_open=answer_open,
-        answer_close=answer_close,
-        judge=judge,
-    )
+    ctx = BuildContext(data_dir=data_dir, judge=judge)
     configure_score_workers(config["max_score_workers"])
     n_repeats = repeats(config)
     seed = sampling["seed"] if "seed" in sampling else None

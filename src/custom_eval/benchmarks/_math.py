@@ -14,6 +14,10 @@ from inspect_ai.solver import TaskState
 
 MATH_METRICS = ("strict", "lenient")
 
+BOXED_OPEN = "\\boxed{"
+BOXED_CLOSE = "}"
+"""Markers of the answer the strict score reads: the last `\\boxed{...}`, braces balanced."""
+
 TIMEOUT_S = 10.0
 """Budget for one math checker call in a score worker: parsing the targets, or
 checking an answer (which parses the targets again, see `check_answer`)."""
@@ -102,18 +106,15 @@ async def _check(text: str, targets: tuple[str, ...]) -> tuple[bool, str, str | 
 
 
 @scorer(metrics=score_metrics(MATH_METRICS))
-def math_answer(answer_open: str, answer_close: str) -> Scorer:
-    r"""Math equivalence on the answer between the run's markers.
+def math_answer() -> Scorer:
+    r"""Math equivalence on the final `\boxed{}` answer.
 
-    `strict`: the text between the last answer markers in the final output
-    (reasoning excluded) must be mathematically equivalent to the target; no
-    markers means incorrect. `lenient`: same when the markers are present;
-    otherwise Inspect's default extraction (last `\boxed{}`, "answer is ...",
-    last number, ...) over the whole final output.
-
-    Args:
-        answer_open: Opening answer marker.
-        answer_close: Closing answer marker.
+    `strict`: the content of the last `\boxed{}` in the final output (reasoning
+    excluded, braces balanced) must be mathematically equivalent to the target;
+    no `\boxed{}` means incorrect. `lenient`: same when there is a `\boxed{}`;
+    otherwise Inspect's default extraction ("answer is ...", last number, ...)
+    over the whole final output. `format_followed`: whether there is a
+    `\boxed{}`.
     """
     _check_dependency()
 
@@ -121,12 +122,12 @@ def math_answer(answer_open: str, answer_close: str) -> Scorer:
         targets = tuple(target)
         await _validate_targets(targets)
         completion = state.output.completion
-        answer = extract_answer(completion, answer_open, answer_close)
+        answer = extract_answer(completion, BOXED_OPEN, BOXED_CLOSE)
         if answer is not None:
             strict, status, extracted = await _check(answer, targets)
             lenient, lenient_status, lenient_extracted = strict, status, extracted
         else:
-            strict, status, extracted = False, "no_marker", None
+            strict, status, extracted = False, "no_boxed", None
             lenient, lenient_status, lenient_extracted = await _check(
                 completion, targets
             )
@@ -134,7 +135,7 @@ def math_answer(answer_open: str, answer_close: str) -> Scorer:
             value={"strict": float(strict), "lenient": float(lenient)},
             answer=answer,
             metadata={
-                "marker_found": answer is not None,
+                "format_followed": answer is not None,
                 "strict_status": status,
                 "strict_parsed": extracted,
                 "lenient_status": lenient_status,

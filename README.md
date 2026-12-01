@@ -2,9 +2,8 @@
 
 Custom Eval evaluates a model that **vLLM already serves**, given only the
 server's URL. It runs math, code, instruction-following and LLM-judged chat
-benchmarks under **your** system prompts and **your** answer format, and prints
-results tables (mean ± standard error, pass@k, win and tie rates, format and
-truncation rates).
+benchmarks under **your** system prompts, and prints results tables (mean ±
+standard error, pass@k, win and tie rates, format and truncation rates).
 
 - One run = one config file: one model, a list of benchmarks and their system
   prompts (a default one, plus any benchmark's own).
@@ -43,27 +42,31 @@ which files each benchmark reads. If `PATH_TO_CUSTOM_HFD` points to your
 **3. Serve the model** with vLLM, as usual. For reasoning models, start vLLM
 with its reasoning parser so the reasoning is kept out of the judged answer.
 
-**4. Write a config.** Start from one of the two examples in
-`examples/custom_eval/`. Both run `math500`, `aime24`, `aime25`, `humaneval`,
-`mbpp`, `lcb_v5`, `lcb_v6`, `ifeval` and `ifbench`, and differ only in their
+**4. Write a config.** Start from the example
+`examples/custom_eval/config.yaml`. It runs `math500`, `aime24`, `aime25`,
+`humaneval`, `mbpp`, `lcb_v5`, `lcb_v6`, `ifeval` and `ifbench`, with these
 system prompts:
-- `config.yaml`: the default system prompt asks for the final answer in
-  `<answer></answer>` tags; IFEval and IFBench get the same prompt without
-  that instruction (`benchmark_system_prompts`).
-- `mistral_config.yaml`: the same for Mistral models. Its system prompts open
-  with reasoning instructions in Mistral's `[THINK]...[/THINK]` format instead
-  of the helpful-assistant text.
+- the default system prompt, which IFEval and IFBench get, has no format
+  instruction;
+- the math benchmarks get it plus an instruction to state the final answer
+  once in `\boxed{}` (`benchmark_system_prompts`);
+- the code benchmarks get it plus an instruction to put the solution in the
+  last code block, between two ```` ``` ```` lines.
 
 In short, a config looks like this:
 
 ```yaml
 url: https://gpu-node-07:8000/v1
 default_system_prompt: |
-  Think step by step. Put your final answer between <answer> and </answer>.
+  Think step by step.
 benchmark_system_prompts:  # optional: these benchmarks get their own prompt
-  ifeval: |
-    Think step by step.
-answer: ["<answer>", "</answer>"]
+  math500: &math |         # &math names this prompt, *math reuses it
+    Think step by step. Put your final answer in \boxed{}.
+  aime25: *math
+  aime26: *math
+  humaneval: &code |
+    Think step by step. Put your code in a fenced code block.
+  lcb_v6: *code
 data_dir: /data/hf
 output_dir: /results
 exp_name: prompt-a
@@ -98,8 +101,9 @@ only if the run has benchmarks of that kind). For each benchmark they show:
   - pass@k (k = repeats);
 - win-rate benchmarks (`hh_helpful_winrate`): the win rate (the Score again)
   and the tie rate, as % ± stderr;
-- the format rate: the share of outputs that contain your answer markers (`-`
-  where the markers play no part, as in `hh_helpful_winrate`);
+- the format rate: the share of outputs in the benchmark's answer format
+  (math: a `\boxed{}`; code: a fenced code block); `-` for IFEval, IFBench and
+  `hh_helpful_winrate`, which have no answer format;
 - the truncation rate: the share of outputs stopped by `max_tokens` or the
   context window;
 - the number of problems and repeats.
@@ -133,8 +137,8 @@ Scores: `strict` and `lenient` accuracy.
 | `hmmt_nov25` | 30 | HMMT November 2025 (MathArena) |
 | `beyondaime` | 100 | BeyondAIME (ByteDance Seed): problems at least as hard as AIME 11-15 |
 
-**Code.** Score: `pass` (pass@1). Code is accepted with or without your answer
-markers.
+**Code.** Score: `pass` (pass@1). Code is accepted with or without a fenced
+code block.
 
 | Name | Problems | What it is |
 |---|---|---|
@@ -145,9 +149,9 @@ markers.
 | `lcb_v5` | 880 | LiveCodeBench release v5: every problem of the release |
 | `lcb_v6` | 1055 | LiveCodeBench release v6: every problem of the release |
 
-**Instruction following.** The whole final output is checked; the answer
-markers play no part. Scores: prompt-level and instruction-level accuracy,
-each with the checkers' strict and loose modes.
+**Instruction following.** The whole final output is checked. Scores:
+prompt-level and instruction-level accuracy, each with the checkers' strict
+and loose modes.
 
 | Name | Problems | What it is |
 |---|---|---|
@@ -175,26 +179,30 @@ dataset quirks, what was verified, and what is still unreviewed.
 vLLM's reasoning parser (`reasoning_content`) and `<think>` blocks are left out,
 but they are saved in `output_raw/<benchmark>.jsonl`.
 
-**The answer.** The answer is the text between the **last** opening marker and
-the next closing marker after it.
-- If the opening marker ends in `{`, `(`, `[` or `<` and the closing marker is
-  the matching bracket, brackets are balanced, so `\boxed{\frac{1}{2}}` gives
-  `\frac{1}{2}`.
-- An empty closing marker takes the rest of the output.
-- An unterminated last marker means no answer.
+**The math answer.** The answer is the content of the **last** `\boxed{}` in
+the final output. Braces are balanced, so `\boxed{\frac{1}{2}}` gives
+`\frac{1}{2}`. An unterminated last `\boxed{` means no answer.
 
 **Strict and lenient (math).** Both come from the same outputs:
-- `strict`: only the answer between your markers counts. No markers means
-  wrong. This measures whether the model follows your format.
-- `lenient`: the answer between the markers if they are present. Otherwise,
-  the usual extraction over the whole output: the last `\boxed{}`,
-  "the answer is ...", or the last number.
+- `strict`: only the answer in the last `\boxed{}` counts. No `\boxed{}`
+  means wrong, also for an answer in `<answer></answer>` tags or in prose.
+  This measures whether the model follows the `\boxed{}` format.
+- `lenient`: the answer in the last `\boxed{}` if there is one. Otherwise,
+  the usual extraction over the whole output: "the answer is ...", or the
+  last number.
 
-Code has a single score, because code is accepted either way. IFEval and
-IFBench have a single score too: they always check the whole final output,
-with or without markers. `hh_helpful_winrate` reports a win rate and a tie
-rate, also from the whole final output (see
+Code has a single score, because code is accepted with or without a fenced
+code block. IFEval and IFBench have a single score too: they always check the
+whole final output. `hh_helpful_winrate` reports a win rate and a tie rate,
+also from the whole final output (see
 [Win rate](#win-rate-hh_helpful_winrate)).
+
+**The format rate.** The share of outputs in the benchmark's answer format:
+- math: outputs with a `\boxed{}` (the outputs `strict` reads);
+- code: outputs with a fenced code block, i.e. at least two lines that
+  contain ```` ``` ````;
+- IFEval, IFBench and `hh_helpful_winrate`: not applicable, as they have no
+  answer format (`-` in the table, `null` in `results_metadata.jsonl`).
 
 | Benchmarks | User message | How it is checked |
 |---|---|---|
@@ -205,9 +213,8 @@ rate, also from the whole final output (see
 | `ifeval`, `ifbench` | the prompt, verbatim | the official checkers (shipped in `src/custom_eval/_vendor/`), on the whole final output |
 | `hh_helpful_winrate` | the query, verbatim | the LLM judge with DPO's prompt, against the chosen response, in both orders (below) |
 
-**Extracting code.** The code is taken from between the markers if they are
-present, otherwise from the whole output. Within that text, the last fenced
-code block is used if there is one, otherwise the text as-is. HumanEval and
+**Extracting code.** The code is the last fenced code block of the final
+output if there is one, otherwise the whole final output as-is. HumanEval and
 MBPP code runs the way their official graders run it: an
 `if __name__ == "__main__":` block in the answer (its own tests, a demo) is
 not executed.
@@ -224,7 +231,7 @@ not executed.
   transcription artifact; the label is removed.
 
 **Your response** is the whole final output (reasoning excluded), with its
-surrounding whitespace removed. Your answer markers play no part.
+surrounding whitespace removed. There is no answer format (no format rate).
 
 **The judge** compares your response with the chosen one twice: once with yours
 as response A and the chosen one as B, once the other way round. Each judge
@@ -273,13 +280,19 @@ gives a tie.
   between runs, so every sample gets exactly the text you wrote: its
   benchmark's entry in `benchmark_system_prompts`, or else
   `default_system_prompt`. So one run can give benchmarks different prompts,
-  e.g. IFEval and IFBench without the answer-tag instruction (as in the
-  examples). A prompt is never templated and never read as a file. Inspect's
-  own `system_message()` does both, which is why it isn't used.
+  e.g. a `\boxed{}` instruction for math, a code-block instruction for code,
+  and no format instruction for IFEval and IFBench (as in the example). A
+  prompt is never templated and never read as a file. Inspect's own
+  `system_message()` does both, which is why it isn't used.
 - **No format instruction of our own.** The format instruction lives in your
   system prompt, so you decide its wording. That is why `strict` exists: it
-  shows whether the model followed your format. `lenient` shows the
+  shows whether the model followed the format. `lenient` shows the
   underlying ability anyway.
+- **Fixed answer formats.** Configurable answer markers only ever mattered
+  for math: code is accepted with or without them, and IFEval and IFBench
+  check the whole output. So each kind of benchmark reads one fixed format
+  (math: the last `\boxed{}`; code: the last fenced code block), and the old
+  `answer` key is deprecated and ignored.
 - **Offline by construction.** The GPU nodes have no internet, GitHub or
   Hugging Face. So datasets are read as plain parquet/jsonl files, never through
   a Hugging Face cache. The IFEval, IFBench and LiveCodeBench checkers and the
@@ -327,8 +340,8 @@ gives a tie.
 | `url` | yes (or on the command line) | vLLM server URL, with or without `/v1`. Requests carry no API key and skip TLS verification. A URL after the config on the command line, or `-u`/`--url`, replaces it. |
 | `model` | no | Served model id. Without it the server must serve exactly one model; with it, the model must be served. Checked via `/v1/models`. `-m`/`--model` replaces it. |
 | `default_system_prompt` | yes | Text inserted verbatim as the system message of every sample of every benchmark not in `benchmark_system_prompts`. `null` sends no system message (the chat template's default then applies). |
-| `benchmark_system_prompts` | no | System prompts of specific benchmarks, as `name: prompt`, keyed by the benchmark's name exactly as written in `benchmarks` (any other key is refused). Each replaces `default_system_prompt` for that benchmark; `null` sends no system message. To give several benchmarks one prompt without pasting it twice, use a YAML anchor: `&if_prompt` after `ifeval:` names its prompt, and `ifbench: *if_prompt` reuses it (as in the examples). |
-| `answer` | yes | `[open, close]` final-answer markers, e.g. `["<answer>", "</answer>"]` or `["\\boxed{", "}"]`. |
+| `benchmark_system_prompts` | no | System prompts of specific benchmarks, as `name: prompt`, keyed by the benchmark's name exactly as written in `benchmarks` (any other key is refused). Each replaces `default_system_prompt` for that benchmark; `null` sends no system message. To give several benchmarks one prompt without pasting it twice, use a YAML anchor: `&math_prompt` after `math500:` names its prompt, and `aime24: *math_prompt` reuses it (as in the example). |
+| `answer` | no | Deprecated and ignored (a warning is printed). Math reads the last `\boxed{}`, code the last fenced code block, and IFEval/IFBench the whole final output (see [How answers are scored](#how-answers-are-scored)). |
 | `data_dir` | yes | Dataset root (see [Dataset files](#dataset-files)). |
 | `output_dir` | yes | Parent folder of the run folders: every run writes to a new folder in it (see [Outputs](#outputs)). `--resume` continues a run in its folder. |
 | `exp_name` | no (`""`) | Prefix of the run folder's name. Empty or `null`: no prefix. |
@@ -418,12 +431,12 @@ Inside it:
     `stderr`, clustered by problem.
   - With repeats > 1, each metric also has `per_repeat` (one mean per repeat)
     and, for accuracy benchmarks, `pass@k` (k = repeats: any repeat correct).
-  - Each line also has `format_rate` (`null` where the answer markers play no
-    part, as in `hh_helpful_winrate`), `truncation_rate`,
-    `mean_output_tokens`, `n_problems`, `repeats` and the log path.
+  - Each line also has `format_rate` (`null` for IFEval, IFBench and
+    `hh_helpful_winrate`), `truncation_rate`, `mean_output_tokens`,
+    `n_problems`, `repeats` and the log path.
   - IFEval and IFBench report the four official scores: `prompt_strict`,
     `prompt_loose`, `inst_strict` and `inst_loose` (strict and loose are the
-    checkers' two modes, not the answer tags).
+    checkers' two modes, not math's strict and lenient).
   - `hh_helpful_winrate` reports `win_rate` and `tie_rate`.
 - `output_raw/<benchmark>.jsonl` (e.g. `output_raw/math500.jsonl`): one line
   per generation of that benchmark, with:
@@ -479,9 +492,9 @@ Without `--resume`, a run always starts in a new folder.
 or on the command line), `data_dir`, `max_generation_workers` and
 `max_score_workers` between attempts; `output_dir` and `exp_name` are not used
 by a resume.
-Changing `default_system_prompt`, `benchmark_system_prompts`, `answer`,
-`benchmarks`, `repeats`, `sampling` or `judge` is refused, because it would
-mix two different runs. Start a new run (without `--resume`) for those.
+Changing `default_system_prompt`, `benchmark_system_prompts`, `benchmarks`,
+`repeats`, `sampling` or `judge` is refused, because it would mix two
+different runs. Start a new run (without `--resume`) for those.
 
 **The model.** The model is compared as the served model id: the one in the run
 folder's `config.yaml` against the one served now (the config's `model` or
@@ -551,8 +564,8 @@ Add a module under `src/custom_eval/benchmarks/` (see `math_tasks.py`), with:
 - an entry in the module's `BENCHMARKS` list.
 
 Then register the module in `src/custom_eval/benchmarks/__init__.py`. The
-scorer returns a dict `Score.value` of pass/fail keys and, if the benchmark
-reports a format rate (`format_rate`), `metadata["marker_found"]`.
+scorer returns a dict `Score.value` of pass/fail keys and, for a benchmark
+with an answer format (`has_format`), `metadata["format_followed"]`.
 
 The `Benchmark` entry also says:
 - which results table shows it (`table`: `accuracy` or `winrate`);
@@ -571,6 +584,6 @@ Tests: `pytest tests/custom_eval`.
 | `src/custom_eval/` | the suite: CLI (`cli.py`), config, model access, results |
 | `src/custom_eval/benchmarks/` | the benchmarks, and `NOTES.md` (per-benchmark decisions) |
 | `src/custom_eval/_vendor/` | shipped checker code and NLTK data (see its `README.md`) |
-| `examples/custom_eval/` | example run configs (see [Quick start](#quick-start)) |
+| `examples/custom_eval/` | example run config (see [Quick start](#quick-start)) |
 | `tests/custom_eval/` | the suite's tests |
 | `src/inspect_ai/`, `docs/`, `design/` | Inspect AI (upstream) and its docs: <https://inspect.aisi.org.uk/> |

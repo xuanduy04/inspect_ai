@@ -3,7 +3,6 @@ import secrets
 import sys
 
 from custom_eval._score_pool import score_slots
-from custom_eval.answer import extract_answer
 from inspect_ai.util import sandbox
 
 PROGRAM_TIMEOUT_S = 10
@@ -23,23 +22,24 @@ MAX_DETAIL_CHARS = 2000
 """Truncation for stderr / error text kept in score metadata."""
 
 
-def code_source(
-    completion: str, answer_open: str, answer_close: str
-) -> tuple[str, bool]:
-    """Text that holds the code: between the last answer markers, or the whole output.
+def _fence_lines(lines: list[str]) -> list[int]:
+    """Indices of the fence lines: lines containing three backticks."""
+    return [i for i, line in enumerate(lines) if "```" in line]
+
+
+def has_code_block(text: str) -> bool:
+    """Whether `text` has a fenced code block: at least two fence lines.
+
+    The same fences `extract_code` uses, so True exactly when it takes the code
+    from a fenced block.
 
     Args:
-        completion: Final model output (reasoning excluded).
-        answer_open: Opening answer marker.
-        answer_close: Closing answer marker.
+        text: Final model output (reasoning excluded).
 
     Returns:
-        (text, whether the markers were found).
+        Whether there is a fenced code block.
     """
-    answer = extract_answer(completion, answer_open, answer_close)
-    if answer is None:
-        return completion, False
-    return answer, True
+    return len(_fence_lines(text.split("\n"))) >= 2
 
 
 def extract_code(text: str) -> str:
@@ -55,7 +55,7 @@ def extract_code(text: str) -> str:
         The code.
     """
     lines = text.split("\n")
-    fences = [i for i, line in enumerate(lines) if "```" in line]
+    fences = _fence_lines(lines)
     if len(fences) >= 2:
         return "\n".join(lines[fences[-2] + 1 : fences[-1]])
     return text

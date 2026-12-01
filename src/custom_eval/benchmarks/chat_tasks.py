@@ -281,9 +281,9 @@ BENCHMARKS = [
         headline_lenient=None,
         label="win rate vs chosen",
         instruction_level=False,
+        has_format=False,
         judge=True,
         table="winrate",
-        format_rate=False,
     ),
 ]
 """LLM-judged chat benchmarks. `hh_helpful_winrate`: single-turn test prompts of
