@@ -248,7 +248,9 @@ BENCHMARKS = [
         label="prompt-level strict acc",
         instruction_level=True,
         has_format=False,
-        judge=False,
+        judge=None,
+        judge_no_thinking=False,
+        aggregate=None,
         table="accuracy",
     ),
     Benchmark(
@@ -261,7 +263,9 @@ BENCHMARKS = [
         label="prompt-level loose acc",
         instruction_level=True,
         has_format=False,
-        judge=False,
+        judge=None,
+        judge_no_thinking=False,
+        aggregate=None,
         table="accuracy",
     ),
 ]

@@ -3,7 +3,8 @@
 Custom Eval evaluates a model that **vLLM already serves**, given only the
 server's URL. It runs math, code, instruction-following and LLM-judged chat
 benchmarks under **your** system prompts, and prints results tables (mean ±
-standard error, pass@k, win and tie rates, format and truncation rates).
+standard error, pass@k, win, length-controlled win and tie rates, format and
+truncation rates).
 
 - One run = one config file: one model, a list of benchmarks and their system
   prompts (a default one, plus any benchmark's own).
@@ -29,10 +30,11 @@ vLLM image's Python 3.12 works):
 pip install -e .
 ```
 
-This adds a few small dependencies: `pyarrow`, the math checker's
-`latex2sympy2-extended` and `antlr4-python3-runtime`, and the IFEval/IFBench
-checkers' `nltk`, `langdetect`, `emoji` and `syllapy`. Nothing is downloaded at
-run time.
+This adds a few dependencies: `pyarrow`, the math checker's
+`latex2sympy2-extended` and `antlr4-python3-runtime`, the IFEval/IFBench
+checkers' `nltk`, `langdetect`, `emoji` and `syllapy`, and `scikit-learn`
+(1.7.2, with `scipy`) for AlpacaEval's and Arena-Hard's official fits. Nothing
+is downloaded at run time.
 
 **2. Put the datasets** under one directory, in the Hugging Face layout
 `<data_dir>/<org>/<name>/...`. [Dataset files](#dataset-files) lists exactly
@@ -99,11 +101,13 @@ only if the run has benchmarks of that kind). For each benchmark they show:
   - the headline metric as % ± stderr: strict and lenient for math; code and
     IFEval/IFBench have a single score, shown in the Strict column;
   - pass@k (k = repeats);
-- win-rate benchmarks (`hh_helpful_winrate`): the win rate (the Score again)
-  and the tie rate, as % ± stderr;
+- win-rate benchmarks (`hh_helpful_winrate`, `alpaca_eval2`,
+  `arena_hard_v01`): the win rate, the length-controlled win rate and the tie
+  rate, as % ± stderr, each `-` where the benchmark does not report it (the
+  Score repeats one of them);
 - the format rate: the share of outputs in the benchmark's answer format
   (math: a `\boxed{}`; code: a fenced code block); `-` for IFEval, IFBench and
-  `hh_helpful_winrate`, which have no answer format;
+  the win-rate benchmarks, which have no answer format;
 - the truncation rate: the share of outputs stopped by `max_tokens` or the
   context window;
 - the number of problems and repeats.
@@ -159,14 +163,26 @@ and loose modes.
 | `ifbench` | 300 | IFBench (headline: prompt-level loose) |
 
 **Chat (LLM judge).** These need an LLM judge (`judge:` in the config, see
-[LLM judge](#llm-judge)). The whole final output is compared with the dataset's
-reference response by the judge, twice, with the two responses' positions
-swapped. Scores: `win_rate` (yours preferred both times; the Score) and
-`tie_rate` (each preferred once).
+[LLM judge](#llm-judge)). The judge compares the whole final output with a
+reference response:
+- `hh_helpful_winrate`: twice, with the two responses' positions swapped.
+  Scores: `win_rate` (yours preferred both times; the Score) and `tie_rate`
+  (each preferred once).
+- `alpaca_eval2`: AlpacaEval 2's official judging (`weighted_alpaca_eval_gpt4_turbo`),
+  with your judge in place of GPT-4 Turbo. Scores: `lc_win_rate` (the
+  length-controlled win rate; the Score) and `win_rate`.
+- `arena_hard_v01`: Arena-Hard-Auto v0.1's official judging, with your judge in
+  place of GPT-4 Turbo. Score: `win_rate`.
+
+These are the benchmarks and metrics of BPO
+([arXiv 2505.19601](https://arxiv.org/abs/2505.19601), §4.2): AlpacaEval 2's
+length-controlled and raw win rates, Arena-Hard's win rate.
 
 | Name | Problems | What it is |
 |---|---|---|
 | `hh_helpful_winrate` | 1947 | Anthropic HH-RLHF, helpful subsets: every single-turn test prompt, against the dataset's chosen response, judged with DPO's prompt |
+| `alpaca_eval2` | 805 | AlpacaEval 2: every instruction, against GPT-4 Turbo's output (`gpt4_1106_preview`) |
+| `arena_hard_v01` | 500 | Arena-Hard-Auto v0.1: every prompt, against GPT-4-0314's answer |
 
 Each benchmark's implementation choices are listed in
 [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md):
@@ -193,16 +209,17 @@ the final output. Braces are balanced, so `\boxed{\frac{1}{2}}` gives
 
 Code has a single score, because code is accepted with or without a fenced
 code block. IFEval and IFBench have a single score too: they always check the
-whole final output. `hh_helpful_winrate` reports a win rate and a tie rate,
-also from the whole final output (see
-[Win rate](#win-rate-hh_helpful_winrate)).
+whole final output. The judged chat benchmarks also judge the whole final
+output (see [Win rate](#win-rate-hh_helpful_winrate),
+[AlpacaEval 2](#alpacaeval-2-alpaca_eval2) and
+[Arena-Hard](#arena-hard-v01-arena_hard_v01)).
 
 **The format rate.** The share of outputs in the benchmark's answer format:
 - math: outputs with a `\boxed{}` (the outputs `strict` reads);
 - code: outputs with a fenced code block, i.e. at least two lines that
   contain ```` ``` ````;
-- IFEval, IFBench and `hh_helpful_winrate`: not applicable, as they have no
-  answer format (`-` in the table, `null` in `results_metadata.jsonl`).
+- IFEval, IFBench and the judged chat benchmarks: not applicable, as they have
+  no answer format (`-` in the table, `null` in `results_metadata.jsonl`).
 
 | Benchmarks | User message | How it is checked |
 |---|---|---|
@@ -212,6 +229,8 @@ also from the whole final output (see
 | `lcb_*` | LiveCodeBench's own prompt, minus its "enclose your code in delimiters" sentences | the official LiveCodeBench runner, public + private tests, 6 s per test |
 | `ifeval`, `ifbench` | the prompt, verbatim | the official checkers (shipped in `src/custom_eval/_vendor/`), on the whole final output |
 | `hh_helpful_winrate` | the query, verbatim | the LLM judge with DPO's prompt, against the chosen response, in both orders (below) |
+| `alpaca_eval2` | the instruction, verbatim | the LLM judge with AlpacaEval's prompt and one-token answer, against GPT-4 Turbo's output (below) |
+| `arena_hard_v01` | the prompt, verbatim | the LLM judge with Arena-Hard's prompt, against GPT-4-0314's answer, in both orders (below) |
 
 **Extracting code.** The code is the last fenced code block of the final
 output if there is one, otherwise the whole final output as-is. HumanEval and
@@ -271,6 +290,99 @@ More helpful: <"A" or "B">
 For example, a judge that answers `A` both times, whichever response is A,
 gives a tie.
 
+### AlpacaEval 2 (`alpaca_eval2`)
+
+This is alpaca_eval's official judging (annotator
+`weighted_alpaca_eval_gpt4_turbo`, alpaca_eval 0.6.6), with your judge in place
+of GPT-4 Turbo.
+
+**The prompts.** AlpacaEval 2's 805 instructions. The reference is GPT-4
+Turbo's output (`gpt4_1106_preview`) from the same file.
+
+**Your response** is the whole final output (reasoning excluded), with its
+surrounding whitespace removed.
+
+**The judge call.** One per instruction:
+- The official prompt (a system and a user message) shows the instruction and
+  two outputs labelled `m` and `M`, and asks for the label of the better one,
+  nothing else.
+- The reference is `m` and yours is `M`, except where alpaca_eval's seeded
+  coin swaps them. The coin depends on the instruction only, so the same
+  instructions are swapped for every model.
+- The request carries exactly `max_tokens: 1`, `temperature: 1`, `top_p: 1`,
+  `logprobs: true` and `top_logprobs: 5`, plus the judge's thinking-off switch
+  (see [LLM judge](#llm-judge)). The judge's `sampling` is not used.
+- If your output is identical to the reference, the preference is 1.5 without
+  a call.
+
+**The preference.** It is read from the top 5 logprobs of the judge's single
+token:
+- P = P(m) / (P(m) + P(M)), counting only tokens that are exactly `m` or `M`.
+  Your win for the instruction is the probability of your output's label.
+- Example: the reference is `m` and the top 5 hold `M` at −0.05 and `m` at
+  −3.0. P(m) = e^−3.0 / (e^−3.0 + e^−0.05) ≈ 0.05, so your win is 0.95.
+- With neither token in the top 5, the instruction has no verdict. There is no
+  retry: the same request would give the same logprobs.
+
+**The scores.**
+- `win_rate`: the mean of your wins over the instructions with a verdict.
+- `lc_win_rate` (the Score): alpaca_eval's length-controlled win rate.
+  - A logistic regression explains each win by the length difference
+    (characters), the instruction's difficulty and "this model". The score is
+    the mean predicted win over all 805 instructions with the length difference
+    set to zero.
+  - As in the official code, the fit also includes, with a small weight, 1,610
+    rows where GPT-4 Turbo was told to be verbose or concise and was judged by
+    GPT-4 Turbo (`df_gamed.csv`). The instruction difficulties come from the
+    same file.
+- The standard errors are alpaca_eval's: the stderr of the wins, and of the
+  predicted wins.
+- With repeats > 1, each repeat is one official evaluation with its own fit.
+  The means are over all (problem, repeat) pairs, and the stderrs are clustered
+  by problem.
+
+### Arena-Hard v0.1 (`arena_hard_v01`)
+
+This is Arena-Hard-Auto v0.1's official judging (commit `2971e34`, the version
+SimPO and BPO used), with your judge in place of GPT-4 Turbo
+(`gpt-4-1106-preview`).
+
+**The prompts.** Arena-Hard-Auto v0.1's 500 prompts. The reference is
+GPT-4-0314's answer.
+
+**Your response** is the whole final output (reasoning excluded), with its
+surrounding whitespace removed.
+
+**Two games per prompt.** Game 1 has GPT-4-0314 as assistant A and yours as
+B; game 2 swaps them. In each game:
+- The official system prompt asks the judge to write its own answer first,
+  compare both answers, and end with one label: `[[A>>B]]`, `[[A>B]]`,
+  `[[A=B]]`, `[[B>A]]` or `[[B>>A]]`. The user message shows the prompt and
+  both answers.
+- The request carries exactly `temperature: 0` and `max_tokens: 4096`, as the
+  official code sends. It sends no thinking setting, so the judge thinks or not
+  as its server's default says.
+- The label is read from the judge's final content (reasoning excluded), and
+  exactly one distinct label must appear.
+- With no label, the judge gets one follow-up turn: "continue your judgment
+  and finish by outputting a final verdict label". Two different labels mean
+  no verdict.
+
+**The score** (`win_rate`, the Score).
+- Each game becomes "battles": `>>` counts as 3 battles, `>` as 1, and `=` is
+  1 tie (half a win). A game without a verdict, or with another label, gives
+  none.
+- Arena-Hard fits a Bradley–Terry model to the battles and reports the win
+  rate against GPT-4-0314. For one model this equals (weighted wins + half the
+  ties) / weighted battles.
+- Example: game 1 says `[[A>B]]` (a GPT-4-0314 win, 1 battle) and game 2 says
+  `[[A>>B]]` (your strong win, 3 battles). This prompt gives 3 wins out of 4
+  battles.
+- The stderr is that ratio's, clustered by prompt. Arena-Hard's own output
+  shows a 95% bootstrap interval instead.
+- With repeats > 1, the score is fit on all repeats' battles, and also per
+  repeat.
+
 ## Why it works this way
 
 - **Only a URL.** The suite never launches or loads a model. It talks to your
@@ -318,6 +430,20 @@ gives a tie.
 - **Judge prompts are part of the benchmark.** A judged benchmark is defined
   by its prompt, so the prompt is fixed in the code. The config only says
   where the judge is served and how it samples.
+- **Official implementations for AlpacaEval 2 and Arena-Hard.** These two
+  benchmarks are defined by their official code: prompts, request parameters,
+  how the verdict is read, and how scores are computed. The suite ports that
+  code and checks it against the original; only the judge model differs. So
+  their judge requests carry the official parameters, not `judge.sampling`.
+- **Thinking off for AlpacaEval 2.** Its official judging reads only the
+  judge's first token (`max_tokens: 1`), so a judge that thinks first never
+  answers. The judge's thinking is therefore turned off with the switch its
+  chat template reads, found by the judge's model name. A judge whose thinking
+  cannot be turned off is not judged: the run stops before anything is
+  generated.
+- **The official length-control data.** alpaca_eval fits the length-controlled
+  win rate with GPT-4 Turbo-judged rows (`df_gamed.csv`) whatever the
+  annotator, so the suite does the same.
 - **Generation and scoring are separate pools.** A sample that has finished
   generating never holds a generation worker while it is scored, so slow
   scoring (code tests, math checks) does not leave the server idle. Math and
@@ -350,7 +476,7 @@ gives a tie.
 | `benchmarks` | yes | Benchmark names from [Benchmarks](#benchmarks). |
 | `repeats` | no (1) | Generations per problem. |
 | `sampling` | no | Request parameters. Keys left out are not sent, so vLLM's defaults (the checkpoint's `generation_config.json`) apply. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty` and `stop` are standard. Any other key (`top_k`, `min_p`, `repetition_penalty`, `chat_template_kwargs`, ...) is sent as-is in the request body. |
-| `judge` | if a judged benchmark is listed | LLM judge served by vLLM: `url` (required), `model` and `sampling` (see [LLM judge](#llm-judge)). |
+| `judge` | if a judged benchmark is listed | LLM judge served by vLLM: `url` (required), `model` and `sampling` (see [LLM judge](#llm-judge)). `sampling` applies to `hh_helpful_winrate` only: `alpaca_eval2` and `arena_hard_v01` send their official parameters. |
 
 ## Dataset files
 
@@ -375,6 +501,8 @@ Every dataset lives under `data_dir` in the Hugging Face layout:
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` | 0.2 MB |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` | 0.1 MB |
 | `hh_helpful_winrate` | `Anthropic/hh-rlhf` | `helpful-*/test.jsonl.gz` | 3.3 MB |
+| `alpaca_eval2` | `tatsu-lab/alpaca_eval` | `alpaca_eval_gpt4_baseline.json`, `df_gamed.csv` | 2.0 MB |
+| `arena_hard_v01` | `lmarena-ai/arena-hard-auto` | `data/arena-hard-v0.1/question.jsonl`, `data/arena-hard-v0.1/model_answer/gpt-4-0314.jsonl` | 1.6 MB |
 
 **LiveCodeBench.** The whole `lighteval/code_generation_lite` repository is over
 100 GB, so fetch only the folders you need. Folder `vN/` holds the problems
@@ -395,8 +523,9 @@ export PATH_TO_CUSTOM_HFD=/abs/path/to/hfd.sh
 Each missing dataset is fetched with
 `bash $PATH_TO_CUSTOM_HFD <repo_id> --dataset --local-dir <data_dir>/<repo_id>`.
 For LiveCodeBench, `--include` is added with only the folders the run needs,
-e.g. `--include v5/* v6/*`. Without the variable, the run stops and lists what
-is missing.
+e.g. `--include v5/* v6/*`; for AlpacaEval 2 and Arena-Hard, only the files
+above (the whole repositories are much larger). Without the variable, the run
+stops and lists what is missing.
 
 ## Outputs
 
@@ -431,13 +560,18 @@ Inside it:
     `stderr`, clustered by problem.
   - With repeats > 1, each metric also has `per_repeat` (one mean per repeat)
     and, for accuracy benchmarks, `pass@k` (k = repeats: any repeat correct).
-  - Each line also has `format_rate` (`null` for IFEval, IFBench and
-    `hh_helpful_winrate`), `truncation_rate`, `mean_output_tokens`,
+  - Each line also has `format_rate` (`null` for IFEval, IFBench and the
+    judged chat benchmarks), `truncation_rate`, `mean_output_tokens`,
     `n_problems`, `repeats` and the log path.
   - IFEval and IFBench report the four official scores: `prompt_strict`,
     `prompt_loose`, `inst_strict` and `inst_loose` (strict and loose are the
     checkers' two modes, not math's strict and lenient).
   - `hh_helpful_winrate` reports `win_rate` and `tie_rate`.
+  - `alpaca_eval2` reports `lc_win_rate` and `win_rate`, and `n_no_verdict`:
+    the outputs whose judge reply named neither output (left out of
+    `win_rate`, kept in `lc_win_rate`).
+  - `arena_hard_v01` reports `win_rate`, and `n_no_verdict`: the games that
+    gave no battle (no label, two different labels, or another label).
 - `output_raw/<benchmark>.jsonl` (e.g. `output_raw/math500.jsonl`): one line
   per generation of that benchmark, with:
   - the messages sent, the output and the reasoning;
@@ -459,6 +593,29 @@ Inside it:
 
   Each line is therefore a complete example: query, both responses and both
   judgements.
+
+  For `alpaca_eval2`, `target` is GPT-4 Turbo's output and `answer` is your
+  response as judged. `judgement.judge_call` holds the judge call:
+  - `identical`: your output equals the reference (preference 1.5, no call);
+  - `switched` and `reference_label`: whether the outputs were swapped, and
+    which label (`m` or `M`) the reference had;
+  - `token` and `top_logprobs`: the judge's token and its top 5 as
+    `[token, logprob]` pairs;
+  - `p_m`: P(m) / (P(m) + P(M)), `null` without a verdict;
+  - `preference`: from 1 (the reference preferred) to 2 (yours preferred),
+    `null` without a verdict; your win is `preference` − 1;
+  - `judge_output` and `judge_stop_reason`.
+
+  For `arena_hard_v01`, `target` is GPT-4-0314's answer and `answer` is your
+  response as judged. `judgement.games` holds both games, each with:
+  - `answer_a` and `answer_b`: which answer (`baseline` or `model`) was A and
+    which was B;
+  - `verdict` (the label or `null`), `winner` (`model`, `baseline`, `tie` or
+    `null`) and `weight` (its battles: 3, 1 or 0);
+  - `judgment`: every attempt's output, each after a line break, as the
+    official code keeps it;
+  - `attempts`: each attempt's `judge_output` (final content, reasoning
+    excluded) and `judge_stop_reason`.
 
   The lines are in a fixed order: repeat 1 of every problem in dataset order,
   then repeat 2, and so on. So line k (k up to the number of problems) is the
@@ -519,36 +676,72 @@ folder's `config.yaml` against the one served now (the config's `model` or
 
 ## LLM judge
 
-`hh_helpful_winrate` is judged by an LLM, which can be served by any vLLM
-server. A run that lists a judged benchmark needs a `judge:` section; without
-one it stops before anything runs (exit 2).
+`hh_helpful_winrate`, `alpaca_eval2` and `arena_hard_v01` are judged by an
+LLM, which can be served by any vLLM server. A run that lists a judged
+benchmark needs a `judge:` section; without one it stops before anything runs
+(exit 2).
 
 ```yaml
 judge:
   url: https://judge-node:8000/v1   # same no-key / no-TLS access as the evaluated model
   model: Qwen/Qwen3-32B             # optional, as for the evaluated model
-  sampling: {temperature: 0.6, top_p: 0.95, top_k: 20, seed: 0}   # optional: the judge's own request parameters
+  sampling: {temperature: 0.6, top_p: 0.95, top_k: 20, seed: 0}   # optional: hh_helpful_winrate's request parameters
 ```
 
 - **The prompt is fixed in the code.** Each judged benchmark fixes its judge
-  prompt and how it reads the verdict. `hh_helpful_winrate` uses DPO's prompt
-  (see [Win rate](#win-rate-hh_helpful_winrate)). The config only says where
+  prompt and how it reads the verdict: `hh_helpful_winrate` uses DPO's prompt
+  (see [Win rate](#win-rate-hh_helpful_winrate)), `alpaca_eval2` and
+  `arena_hard_v01` their official prompts (see
+  [AlpacaEval 2](#alpacaeval-2-alpaca_eval2) and
+  [Arena-Hard](#arena-hard-v01-arena_hard_v01)). The config only says where
   the judge is served and how it samples.
-- **Requests.** Every judge request is an explicit empty system message, so
-  the judge's chat template adds no default system prompt of its own, followed
-  by the filled prompt as the user message.
-- **Sampling.** `sampling` works as for the evaluated model; the evaluated
-  model's `sampling` never applies to the judge. With a `seed`, every first
-  attempt uses it, and retries after an unreadable verdict use seed + 1 and
-  seed + 2.
-- **Thinking.** The judge may think: its reasoning (`reasoning_content`,
-  `<think>`) is never read for the verdict.
+- **Requests.**
+  - `hh_helpful_winrate`: an explicit empty system message, so the judge's
+    chat template adds no default system prompt of its own, then the filled
+    prompt as the user message.
+  - `alpaca_eval2` and `arena_hard_v01`: the official system and user
+    messages (and Arena-Hard's follow-up turn).
+- **Sampling.**
+  - `hh_helpful_winrate`: `sampling` works as for the evaluated model; the
+    evaluated model's `sampling` never applies to the judge. With a `seed`,
+    every first attempt uses it, and retries after an unreadable verdict use
+    seed + 1 and seed + 2.
+  - `alpaca_eval2` and `arena_hard_v01` ignore `sampling`: each request
+    carries exactly the official parameters (`max_tokens: 1`, `temperature:
+    1`, `top_p: 1`, `logprobs`, `top_logprobs: 5`; and `temperature: 0`,
+    `max_tokens: 4096`).
+- **Thinking.**
+  - `hh_helpful_winrate` and `arena_hard_v01`: the judge thinks or not as its
+    server's default says (Arena-Hard's official code sends no thinking
+    setting). Its reasoning (`reasoning_content`, `<think>`) is never read for
+    the verdict.
+  - `alpaca_eval2`: the official judging reads one token, so the judge's
+    thinking is turned off. The switch is the one its chat template reads,
+    found by the judge's model name (its served id without any path prefix:
+    `deepseek-ai/DeepSeek-V4.1-Flash` and `/models/DeepSeek-V4.1-Flash` are
+    both `DeepSeek-V4.1-Flash`) in `NO_THINKING` in `src/custom_eval/judge.py`.
+  - A run listing `alpaca_eval2` with a judge that is not there stops before
+    anything runs (exit 2, no run folder): its thinking cannot be turned off.
+  - If a reply still carries reasoning (the switch did not work, or the
+    server's reasoning parser moved the answer into `reasoning_content`),
+    `alpaca_eval2` ends as `error`; the other benchmarks are unaffected.
+- **Judges whose thinking can be turned off** (`NO_THINKING`, each checked
+  against the model's chat template on the Hub):
+
+  | Judge | Switch sent |
+  |---|---|
+  | `DeepSeek-V4.1-Flash`, `-1017`, `-1214` | `chat_template_kwargs: {thinking_mode: chat}` |
+  | `Qwen3.5-27B`, `Qwen3.5-35B-A3B`, `Qwen3.6-27B(-FP8)`, `Qwen3.6-35B-A3B(-FP8)`, `Qwen3.8-27B(-FP8)`, `Qwen3.8-Flash-Next(-FP8)` | `chat_template_kwargs: {enable_thinking: false}` |
+
+  To add a judge, add its name and the keys its chat template reads. Some
+  cannot be added: Qwen3.8-2.4T-A95B's template refuses
+  `enable_thinking: false`.
 - **Requests in flight.** The judge gets at most as many at once as the
   evaluated model (`max_generation_workers`, capped at the run's samples),
   counted separately.
 - **Logs.** Every judge call is also in the Inspect log (`logs/`), as a model
-  event with the role `judge`, the judge's reasoning included. Both judge
-  outputs of every generation are in `output_raw/` (see [Outputs](#outputs)).
+  event with the role `judge`, the judge's reasoning included. Every judge
+  call of every generation is in `output_raw/` (see [Outputs](#outputs)).
 
 Judges are always open-weight models, so judged scores are not comparable to
 leaderboards that use proprietary judges. Judge features get added only when a
@@ -569,8 +762,15 @@ with an answer format (`has_format`), `metadata["format_followed"]`.
 
 The `Benchmark` entry also says:
 - which results table shows it (`table`: `accuracy` or `winrate`);
-- whether it needs the LLM judge (`judge`). If it does, its scorer gets the
-  judge with `get_model(role=JUDGE_ROLE, required=True)`; see `chat_tasks.py`.
+- whether it needs the LLM judge (`judge`): `sampling` (connected with the
+  config's judge `sampling`), `official` (connected without, so each request
+  carries only what the benchmark sends), or `None`. Its scorer gets the judge
+  with `get_model(role=JUDGE_ROLE, required=True)`; see `chat_tasks.py`.
+  `judge_no_thinking` makes the run look the judge's thinking-off switch up
+  (see `alpaca_eval_tasks.py`);
+- `aggregate`, for metrics that are not per-sample means (e.g. AlpacaEval's
+  length-controlled win rate): a function of the samples grouped by problem
+  that returns the benchmark's metric entries; see `alpaca_eval_tasks.py`.
 
 Record the benchmark's choices and checks in
 `src/custom_eval/benchmarks/NOTES.md`.

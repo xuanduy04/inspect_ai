@@ -357,7 +357,9 @@ def _code_benchmark(
         label="pass@1",
         instruction_level=False,
         has_format=True,
-        judge=False,
+        judge=None,
+        judge_no_thinking=False,
+        aggregate=None,
         table="accuracy",
     )
 
@@ -377,7 +379,9 @@ BENCHMARKS = [
         label="pass@1",
         instruction_level=False,
         has_format=True,
-        judge=False,
+        judge=None,
+        judge_no_thinking=False,
+        aggregate=None,
         table="accuracy",
     ),
     Benchmark(
@@ -390,7 +394,9 @@ BENCHMARKS = [
         label="pass@1",
         instruction_level=False,
         has_format=True,
-        judge=False,
+        judge=None,
+        judge_no_thinking=False,
+        aggregate=None,
         table="accuracy",
     ),
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),

@@ -16,7 +16,12 @@ from custom_eval.config import (
     system_prompt,
 )
 from custom_eval.download import DataMissingError, ensure_data
-from custom_eval.judge import JUDGE_ROLE, judge_model
+from custom_eval.judge import (
+    JUDGE_ROLE,
+    judge_model,
+    judge_model_id,
+    no_thinking_switch,
+)
 from custom_eval.model import (
     ModelLookupError,
     api_base,
@@ -115,7 +120,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
             f"config.benchmarks: unknown {unknown}; available: {sorted(BENCHMARKS)}"
         )
     benchmarks = [BENCHMARKS[b] for b in config["benchmarks"]]
-    judged = [b.name for b in benchmarks if b.judge]
+    judged = [b.name for b in benchmarks if b.judge is not None]
     if judged and "judge" not in config:
         raise ConfigError(f"config.judge: required by {judged}")
 
@@ -166,9 +171,21 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     model = connect_model(url, model_id, sampling, generation_workers)
     if judge is not None:
         # connect now so a bad judge URL fails before generation starts
-        judge_llm = judge_model(judge, generation_workers)
+        judge_id = judge_model_id(judge)
+        no_thinking = [b.name for b in benchmarks if b.judge_no_thinking]
+        if no_thinking:
+            # a judge whose thinking cannot be turned off stops the whole run
+            no_thinking_switch(judge_id, no_thinking)
+        # `sampling` judges carry the config's judge sampling; `official` ones
+        # only what the benchmark's official implementation sends
+        judges = {
+            kind: judge_model(judge, judge_id, kind == "sampling", generation_workers)
+            for kind in {b.judge for b in benchmarks if b.judge is not None}
+        }
         tasks = [
-            task_with(task, model_roles={JUDGE_ROLE: judge_llm}) if b.judge else task
+            task_with(task, model_roles={JUDGE_ROLE: judges[b.judge]})
+            if b.judge is not None
+            else task
             for b, task in zip(benchmarks, tasks, strict=True)
         ]
 
@@ -215,7 +232,16 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
             with open(raw_dir / f"{benchmark.name}.jsonl", "w", encoding="utf-8") as fw:
                 results.append(
                     write_benchmark(
-                        benchmark, log, sample_ids, model_id, url, n_repeats, fr, fm, fw
+                        benchmark,
+                        log,
+                        sample_ids,
+                        model_id,
+                        url,
+                        n_repeats,
+                        ctx,
+                        fr,
+                        fm,
+                        fw,
                     )
                 )
     print_table(results, BENCHMARKS, console)

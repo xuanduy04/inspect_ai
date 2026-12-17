@@ -1,5 +1,4 @@
 import json
-import math
 import re
 import time
 from datetime import datetime
@@ -9,9 +8,9 @@ from typing import Any, TextIO
 from rich.console import Console
 from rich.table import Table
 
-from custom_eval.benchmarks import Benchmark
-from custom_eval.benchmarks._common import WINRATE_METRICS
+from custom_eval.benchmarks import Benchmark, BuildContext
 from custom_eval.benchmarks.if_tasks import CHECKS
+from custom_eval.stats import average, clustered_stderr, ratio_stderr
 from inspect_ai.log import EvalLog, EvalSample
 from inspect_ai.model import ContentReasoning, ContentText
 
@@ -22,35 +21,6 @@ RUN_DIR_TIME_FORMAT = "%Y%m%d-%H_%M_%S"
 """Start time ending a run folder's name, in local time. Fixed width, so among
 folders with the same prefix (exp_name and model) alphabetical order is
 chronological order."""
-
-
-def _mean(values: list[float]) -> float:
-    return sum(values) / len(values)
-
-
-def clustered_stderr(per_problem: list[list[float]]) -> float | None:
-    """Standard error of the overall mean, clustered by problem.
-
-    The mean over repeats of each problem is one observation; the stderr is
-    their sample standard deviation over sqrt(number of problems). With one
-    repeat this is the usual binomial standard error.
-    """
-    means = [_mean(v) for v in per_problem]
-    n = len(means)
-    if n < 2:
-        return None
-    mu = _mean(means)
-    return math.sqrt(sum((m - mu) ** 2 for m in means) / (n - 1) / n)
-
-
-def ratio_stderr(followed: list[float], totals: list[float]) -> float | None:
-    """Standard error of sum(followed)/sum(totals), clustered by problem (delta method)."""
-    n = len(totals)
-    if n < 2 or sum(totals) == 0:
-        return None
-    r = sum(followed) / sum(totals)
-    resid = sum((y - r * x) ** 2 for y, x in zip(followed, totals, strict=True))
-    return math.sqrt(n / (n - 1) * resid) / sum(totals)
 
 
 def _reasoning(sample: EvalSample) -> str | None:
@@ -117,15 +87,22 @@ def raw_record(benchmark: str, model: str, sample: EvalSample) -> dict[str, Any]
 
 
 def benchmark_result(
-    benchmark: Benchmark, model: str, url: str, repeats: int, samples: list[EvalSample]
+    benchmark: Benchmark,
+    model: str,
+    url: str,
+    repeats: int,
+    samples: list[EvalSample],
+    ctx: BuildContext,
 ) -> dict[str, Any]:
     """One `results_metadata.jsonl` line: a benchmark's metrics and run details.
 
     Every metric is the mean over all (problem, repeat) pairs, with its stderr
     clustered by problem. With several repeats, the per-repeat means are added,
     and for accuracy benchmarks `pass@k` (k = repeats, any repeat correct).
-    `format_rate` is the share of outputs that follow the benchmark's answer
-    format, None for a benchmark without one.
+    A benchmark's `aggregate` adds its own metrics and fields (e.g.
+    AlpacaEval's length-controlled win rate). `format_rate` is the share of
+    outputs that follow the benchmark's answer format, None for a benchmark
+    without one.
     """
     by_problem: dict[Any, list[EvalSample]] = {}
     for sample in samples:
@@ -136,14 +113,14 @@ def benchmark_result(
     for key in benchmark.metrics:
         per_problem = [[float(_the_score(s).value[key]) for s in p] for p in problems]
         entry: dict[str, Any] = {
-            "mean": _mean([v for p in per_problem for v in p]),
+            "mean": average([v for p in per_problem for v in p]),
             "stderr": clustered_stderr(per_problem),
         }
         if repeats > 1:
             if benchmark.table == "accuracy":
-                entry[f"pass@{repeats}"] = _mean([float(max(p)) for p in per_problem])
+                entry[f"pass@{repeats}"] = average([float(max(p)) for p in per_problem])
             entry["per_repeat"] = [
-                _mean(
+                average(
                     [
                         float(_the_score(s).value[key])
                         for p in problems
@@ -171,6 +148,11 @@ def benchmark_result(
                 "stderr": ratio_stderr(followed, totals),
             }
 
+    extra: dict[str, Any] = {}
+    if benchmark.aggregate is not None:
+        aggregated, extra = benchmark.aggregate(ctx, problems, repeats)
+        metrics.update(aggregated)
+
     output_tokens = [
         s.output.usage.output_tokens for s in samples if s.output.usage is not None
     ]
@@ -185,17 +167,18 @@ def benchmark_result(
         "headline": benchmark.headline,
         "headline_lenient": benchmark.headline_lenient,
         "metrics": metrics,
-        "format_rate": _mean(
+        "format_rate": average(
             [float(_the_score(s).metadata["format_followed"]) for s in samples]
         )
         if benchmark.has_format
         else None,
-        "truncation_rate": _mean(
+        "truncation_rate": average(
             [float(s.output.stop_reason in TRUNCATED_STOP_REASONS) for s in samples]
         ),
-        "mean_output_tokens": _mean([float(t) for t in output_tokens])
+        "mean_output_tokens": average([float(t) for t in output_tokens])
         if output_tokens
         else None,
+        **extra,
     }
 
 
@@ -225,6 +208,7 @@ def write_benchmark(
     model: str,
     url: str,
     repeats: int,
+    ctx: BuildContext,
     results: TextIO,
     results_metadata: TextIO,
     raw: TextIO,
@@ -244,6 +228,8 @@ def write_benchmark(
         model: Evaluated model id.
         url: Server URL.
         repeats: Repeats per problem.
+        ctx: The run's build context (for benchmark-level metrics that read
+            dataset files).
         results: Open `results.jsonl`.
         results_metadata: Open `results_metadata.jsonl`.
         raw: Open `output_raw/<benchmark>.jsonl`.
@@ -266,7 +252,7 @@ def write_benchmark(
         score_mean = None
         score_stderr = None
     else:
-        result = benchmark_result(benchmark, model, url, repeats, samples)
+        result = benchmark_result(benchmark, model, url, repeats, samples, ctx)
         result["log"] = log.location
         headline = result["metrics"][benchmark.headline]
         score_mean = headline["mean"]
@@ -289,7 +275,7 @@ def write_benchmark(
 
 
 def _pct(entry: dict[str, Any] | None) -> str:
-    if entry is None:
+    if entry is None or entry["mean"] is None:
         return "-"
     text = f"{100 * entry['mean']:.2f}"
     if entry["stderr"] is not None:
@@ -373,13 +359,21 @@ def _accuracy_table(
     return table
 
 
+WINRATE_COLUMNS = (
+    ("Win rate", "win_rate"),
+    ("LC win rate", "lc_win_rate"),
+    ("Tie rate", "tie_rate"),
+)
+"""Win-rate table columns after Score, as (header, metric key). A benchmark
+without the metric shows `-`."""
+
+
 def _winrate_table(
     results: list[dict[str, Any]], benchmarks: dict[str, Benchmark]
 ) -> Table:
-    """Win-rate benchmarks: score (a copy of the win rate), win and tie rates, format, truncation."""
-    win_key, tie_key = WINRATE_METRICS
+    """Win-rate benchmarks: score, win, length-controlled win and tie rates, format, truncation."""
     table = Table(title="Win rates (%, mean ± stderr)")
-    for column in ("Benchmark", "Score", "Win rate", "Tie rate"):
+    for column in ("Benchmark", "Score", *(header for header, _ in WINRATE_COLUMNS)):
         table.add_column(column)
     for column in ("Format", "Truncated", "Problems", "Repeats"):
         table.add_column(column, justify="right")
@@ -389,15 +383,17 @@ def _winrate_table(
             table.add_row(
                 benchmark.name,
                 f"[red]{result['status']}[/red]",
-                *["-"] * 6,
+                *["-"] * (len(WINRATE_COLUMNS) + 4),
             )
             continue
         metrics = result["metrics"]
         table.add_row(
             benchmark.name,
             _pct(metrics[benchmark.headline]),
-            _pct(metrics[win_key]),
-            _pct(metrics[tie_key]),
+            *(
+                _pct(metrics[key] if key in metrics else None)
+                for _, key in WINRATE_COLUMNS
+            ),
             _rate(result["format_rate"]),
             _rate(result["truncation_rate"]),
             str(result["n_problems"]),

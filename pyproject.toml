@@ -219,6 +219,10 @@ dependencies = [
   "langdetect==1.0.9",
   "emoji==2.16.0",
   "syllapy==0.8.0",
+  # AlpacaEval's length-controlled win rate and Arena-Hard's score are their
+  # official scikit-learn fits. 1.7.2 is the last release that runs that code
+  # unchanged: 1.8 deprecates and 1.10 removes LogisticRegression's `penalty`.
+  "scikit-learn==1.7.2",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",

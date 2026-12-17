@@ -282,7 +282,9 @@ BENCHMARKS = [
         label="win rate vs chosen",
         instruction_level=False,
         has_format=False,
-        judge=True,
+        judge="sampling",
+        judge_no_thinking=False,
+        aggregate=None,
         table="winrate",
     ),
 ]

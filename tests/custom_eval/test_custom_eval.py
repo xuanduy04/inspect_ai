@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from custom_eval.answer import extract_answer
+from custom_eval.benchmarks import BuildContext
 from custom_eval.benchmarks._code import extract_code, has_code_block
 from custom_eval.benchmarks.code_tasks import humaneval_program, lcb_prompt
 from custom_eval.benchmarks.if_tasks import _clean_kwargs, follow_instructions
@@ -28,6 +30,9 @@ from custom_eval.results import (
     ratio_stderr,
     run_dir_name,
 )
+
+_CTX = BuildContext(Path("/data"), None)
+"""Build context for result computations that read no dataset files."""
 
 
 def _config(**overrides: object) -> dict[str, object]:
@@ -891,8 +896,8 @@ def test_if_format_rate_is_not_applicable() -> None:
         for i in range(2)
     ]
     results = [
-        benchmark_result(BENCHMARKS["ifeval"], "m", "u", 1, ifeval),
-        benchmark_result(BENCHMARKS["aime24"], "m", "u", 1, math),
+        benchmark_result(BENCHMARKS["ifeval"], "m", "u", 1, ifeval, _CTX),
+        benchmark_result(BENCHMARKS["aime24"], "m", "u", 1, math, _CTX),
     ]
     assert results[0]["format_rate"] is None
     assert results[1]["format_rate"] == 0.5
@@ -1249,7 +1254,7 @@ def test_benchmark_result_winrate_has_no_pass_at_k_or_format_rate() -> None:
         sample("b", 1, {"win_rate": 0.0, "tie_rate": 0.0}, False),
         sample("b", 2, {"win_rate": 1.0, "tie_rate": 0.0}, False),
     ]
-    hh = benchmark_result(BENCHMARKS["hh_helpful_winrate"], "m", "u", 2, samples)
+    hh = benchmark_result(BENCHMARKS["hh_helpful_winrate"], "m", "u", 2, samples, _CTX)
     assert hh["format_rate"] is None
     assert hh["metrics"]["win_rate"] == {
         "mean": 0.5,
@@ -1266,7 +1271,7 @@ def test_benchmark_result_winrate_has_no_pass_at_k_or_format_rate() -> None:
         sample(s.id, s.epoch, {"strict": 1.0, "lenient": 1.0}, s.id == "a")  # type: ignore[arg-type]
         for s in samples
     ]
-    aime = benchmark_result(BENCHMARKS["aime24"], "m", "u", 2, math)
+    aime = benchmark_result(BENCHMARKS["aime24"], "m", "u", 2, math, _CTX)
     assert aime["format_rate"] == 0.5 and aime["metrics"]["strict"]["pass@2"] == 1.0
 
 
@@ -1318,16 +1323,19 @@ def test_print_table_one_table_per_kind() -> None:
         "Benchmark",
         "Score",
         "Win rate",
+        "LC win rate",
         "Tie rate",
         "Format",
         "Truncated",
         "Problems",
         "Repeats",
     ]
+    # hh has no length-controlled win rate
     assert cells(both, "hh_helpful_winrate") == [
         "hh_helpful_winrate",
         "84.12 ± 0.71",
         "84.12 ± 0.71",
+        "-",
         "9.30 ± 0.55",
         "-",
         "0.0",
@@ -1341,5 +1349,773 @@ def test_print_table_one_table_per_kind() -> None:
     assert cells(printed([failed]), "hh_helpful_winrate") == [
         "hh_helpful_winrate",
         "error",
-        *["-"] * 6,
+        *["-"] * 7,
     ]
+
+
+# --- AlpacaEval 2 and Arena-Hard v0.1 ---------------------------------------
+
+
+def _synthetic_lc_case(
+    n: int = 120,
+) -> tuple[list[float | None], list[int], list[int], list[dict[str, str]]]:
+    """A length-biased synthetic AlpacaEval run and its gamed rows (df_gamed.csv rows).
+
+    Values are multiples of 1/1024, exact in binary and in their decimal
+    text, so alpaca_eval (pandas) and the suite (`float()`) read the same
+    numbers. The official values pinned below were computed by alpaca_eval
+    0.6.6 (scikit-learn 1.7.2) on this same case.
+    """
+    import math
+    import random
+
+    rng = random.Random(7)
+    difficulty = [rng.randint(-2048, 2048) / 1024 for _ in range(n)]
+    len_reference = [rng.randint(200, 2000) for _ in range(n)]
+    len_model = [rng.randint(100, 4000) for _ in range(n)]
+    # longer outputs win more often, harder instructions less often
+    preference: list[float | None] = [
+        min(
+            max(round((0.7 + 0.25 * math.tanh((lm - lr) / 600) - 0.1 * d) * 1024), 0),
+            1024,
+        )
+        / 1024
+        for d, lr, lm in zip(difficulty, len_reference, len_model, strict=True)
+    ]
+    for i in (3, 17):
+        if i < n:
+            preference[i] = None
+    gamed = []
+    for model in ("verbose", "concise"):
+        for i in range(n):
+            gamed.append(
+                {
+                    "preference": repr(rng.randint(0, 1024) / 1024),
+                    "index": str(i),
+                    "std_delta_len": repr(rng.randint(-4096, 4096) / 1024),
+                    "instruction_difficulty": repr(difficulty[i]),
+                    "not_gamed_baseline": "False",
+                    "model": model,
+                }
+            )
+    return preference, len_reference, len_model, gamed
+
+
+def test_alpaca_eval_template_is_the_official_file() -> None:
+    import hashlib
+    import re
+
+    from custom_eval.benchmarks.alpaca_eval_tasks import CLF_TEMPLATE, TEMPLATE_FIELDS
+
+    # sha256 of alpaca_eval 0.6.6's alpaca_eval_clf_gpt4_turbo/alpaca_eval_clf.txt
+    assert (
+        hashlib.sha256(CLF_TEMPLATE.encode()).hexdigest()
+        == "784227e6dc2832fc08c43d2c8ea3a308e7523780187a1aaad2f85e30bac85f62"
+    )
+    # make_prompts fills the placeholders in order of first appearance
+    assert tuple(re.findall(r"{([^ \s]+?)}", CLF_TEMPLATE)) == TEMPLATE_FIELDS
+
+
+def test_alpaca_eval_judge_messages_fill_like_make_prompts() -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import judge_messages
+
+    system, user = judge_messages("Name a color.", "  Red.\n", "Blue")
+    assert system.role == "system" and user.role == "user"
+    assert system.text.startswith("You are a highly efficient assistant")
+    assert system.text.endswith("most accurate and human-preferred answers.")
+    assert '"instruction": """Name a color.""",' in user.text
+    # outputs are inserted verbatim, only the messages' ends are stripped
+    assert '"output": """  Red.\n"""' in user.text
+    assert '"output": """Blue"""' in user.text
+    assert user.text.startswith("I require a leaderboard")
+    assert user.text.endswith("## Best Model Identifier")
+    # each placeholder's first occurrence is filled in turn, as upstream: an
+    # instruction holding "{output_2}" gets output 2, the real slot stays
+    _, user = judge_messages("Say {output_2}", "R", "S")
+    assert '"""Say S"""' in user.text and '"output": """{output_2}"""' in user.text
+
+
+def test_alpaca_eval_prompt_to_chatml_splits_like_upstream() -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import prompt_to_chatml
+
+    messages = prompt_to_chatml(
+        "<|im_start|>system\n s \n<|im_end|>\n<|im_start|>user\nu\n<|im_end|>\n"
+        "<|im_start|>assistant\na<|im_end|>"
+    )
+    assert [(m.role, m.text) for m in messages] == [
+        ("system", "s"),
+        ("user", "u"),
+        ("assistant", "a"),
+    ]
+    with pytest.raises(ValueError, match="unsupported role"):
+        prompt_to_chatml("<|im_start|>tool\nx\n<|im_end|>")
+
+
+def test_alpaca_eval_swap_coin_matches_alpaca_eval() -> None:
+    import random
+
+    from custom_eval.benchmarks.alpaca_eval_tasks import is_switched
+
+    for text in ["", "a", "How do I wrap a present neatly?", "x" * 500]:
+        expected = random.Random("is_switched_outputs" + text + "0").choices(
+            [False, True], k=1
+        )[0]
+        assert is_switched(text) == expected
+    # checked against alpaca_eval's published annotations (preference vs reply)
+    assert is_switched("How did US states get their names?")
+    assert not is_switched("What is some cool music from the 1920s?")
+    assert not is_switched("How do I wrap a present neatly?")
+
+
+@pytest.mark.parametrize(
+    "top,expected",
+    [
+        # Meta-Llama-3-8B-Instruct's first annotation: P(m) = 0.0236894751
+        (
+            [("M", -0.023975965), ("m", -3.7427258), ("Both", -14.4), ("The", -15.7)],
+            2 - 0.0236894751,
+        ),
+        ([("M", -0.1), ("x", -2.0)], 2.0),
+        ([("m", -0.1), ("x", -2.0)], 1.0),
+        ([("m", -0.6931471805599453), ("M", -0.6931471805599453)], 1.5),
+        # the last logprob of a repeated token counts, as in the dict upstream
+        ([("m", -5.0), ("M", -0.1), ("m", -0.1)], 1.5),
+        ([(" M", -0.1), ("Model", -1.0)], None),
+        ([], None),
+    ],
+)
+def test_alpaca_eval_parse_preference(
+    top: list[tuple[str, float]], expected: float | None
+) -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import parse_preference
+    from inspect_ai.model import TopLogprob
+
+    result = parse_preference([TopLogprob(token=t, logprob=lp) for t, lp in top])
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected, abs=1e-10)
+
+
+def _logprob_output(
+    token: str, top: list[tuple[str, float]], reasoning: str | None = None
+) -> object:
+    from inspect_ai.model import (
+        ChatCompletionChoice,
+        ChatMessageAssistant,
+        ContentReasoning,
+        ContentText,
+        Logprob,
+        Logprobs,
+        ModelOutput,
+        TopLogprob,
+    )
+
+    content: list[ContentReasoning | ContentText] = [ContentText(text=token)]
+    if reasoning is not None:
+        content.insert(0, ContentReasoning(reasoning=reasoning))
+    return ModelOutput(
+        model="judge",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(content=content),
+                stop_reason="max_tokens",
+                logprobs=Logprobs(
+                    content=[
+                        Logprob(
+                            token=token,
+                            logprob=top[0][1] if top else 0.0,
+                            top_logprobs=[
+                                TopLogprob(token=t, logprob=lp) for t, lp in top
+                            ],
+                        )
+                    ]
+                ),
+            )
+        ],
+    )
+
+
+class _ScriptedLogprobJudge:
+    """Stand-in for the AlpacaEval judge: replies from a script, recording requests."""
+
+    name = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+    def __init__(self, reply: object) -> None:
+        self.reply = reply
+        self.requests: list[tuple[list[object], object]] = []
+
+    async def generate(self, input: list[object], config: object) -> object:
+        self.requests.append((input, config))
+        return self.reply(input)  # type: ignore[operator]
+
+
+async def test_alpaca_eval_judge_instruction_requests_and_swaps() -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import judge_instruction
+    from custom_eval.judge import NO_THINKING
+
+    switch = NO_THINKING["DeepSeek-V4.1-Flash"]
+    # the judge always prefers the output shown as M
+    judge = _ScriptedLogprobJudge(
+        lambda _: _logprob_output("M", [("M", -0.01), ("m", -4.6)])
+    )
+    swapped = "How did US states get their names?"  # the coin swaps it
+    call = await judge_instruction(judge, swapped, "REF", "OURS", switch)  # type: ignore[arg-type]
+    ((messages, config),) = judge.requests
+    user = messages[1].text  # type: ignore[attr-defined]
+    # swapped: ours is m (output 1), the reference is M (output 2)
+    assert user.index('"""OURS"""') < user.index('"""REF"""')
+    assert call["switched"] and call["reference_label"] == "M"
+    # M (the reference) preferred: mapped back, ours gets 3 - (2 - P(m))
+    p_m = math.exp(-4.6) / (math.exp(-4.6) + math.exp(-0.01))
+    assert call["p_m"] == pytest.approx(p_m, rel=1e-12)
+    assert call["preference"] == pytest.approx(1 + p_m, rel=1e-12)
+    assert call["token"] == "M" and call["top_logprobs"] == [["M", -0.01], ["m", -4.6]]
+    # exactly the annotator's parameters plus the thinking-off switch
+    assert (config.max_tokens, config.temperature, config.top_p) == (1, 1.0, 1.0)  # type: ignore[attr-defined]
+    assert (config.logprobs, config.top_logprobs) == (True, 5)  # type: ignore[attr-defined]
+    assert config.extra_body == switch  # type: ignore[attr-defined]
+    assert config.seed is None  # type: ignore[attr-defined]
+
+    judge.requests.clear()
+    call = await judge_instruction(
+        judge,  # type: ignore[arg-type]
+        "How do I wrap a present neatly?",  # not swapped
+        "REF",
+        "OURS",
+        switch,
+    )
+    user = judge.requests[0][0][1].text  # type: ignore[attr-defined]
+    assert user.index('"""REF"""') < user.index('"""OURS"""')
+    assert not call["switched"] and call["preference"] == pytest.approx(2 - call["p_m"])
+
+
+async def test_alpaca_eval_judge_instruction_identical_and_no_verdict() -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import judge_instruction
+
+    judge = _ScriptedLogprobJudge(lambda _: _logprob_output("Both", [("Both", -0.1)]))
+    # identical outputs: 1.5 without a request
+    call = await judge_instruction(judge, "q", "same", "same", {})  # type: ignore[arg-type]
+    assert call["identical"] and call["preference"] == 1.5 and judge.requests == []
+    # neither m nor M among the top logprobs: no verdict, no retry
+    call = await judge_instruction(judge, "q", "REF", "OURS", {})  # type: ignore[arg-type]
+    assert call["preference"] is None and call["p_m"] is None
+    assert len(judge.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda: _logprob_output("M", [("M", -0.1)], reasoning="Let me think"),
+        lambda: _logprob_output("<think>", [("<think>", -0.01), ("M", -6.0)]),
+    ],
+)
+async def test_alpaca_eval_judge_instruction_refuses_a_thinking_judge(
+    reply: object,
+) -> None:
+    from custom_eval.benchmarks.alpaca_eval_tasks import judge_instruction
+
+    judge = _ScriptedLogprobJudge(lambda _: reply())  # type: ignore[operator]
+    with pytest.raises(RuntimeError, match="answered with reasoning"):
+        await judge_instruction(judge, "q", "REF", "OURS", {})  # type: ignore[arg-type]
+
+
+def test_length_controlled_preferences_match_alpaca_eval() -> None:
+    from custom_eval.benchmarks._lc_glm import (
+        instruction_difficulty,
+        length_controlled_preferences,
+        parse_gamed_rows,
+    )
+    from custom_eval.stats import clustered_stderr
+
+    preference, len_reference, len_model, rows = _synthetic_lc_case()
+    gamed = parse_gamed_rows(rows)
+    predicted = length_controlled_preferences(
+        preference,
+        len_reference,
+        len_model,
+        instruction_difficulty(gamed, len(preference)),
+        gamed,
+    )
+    # alpaca_eval 0.6.6's get_length_controlled_winrate on the same case
+    assert predicted[0] == pytest.approx(0.70752103304292, rel=1e-12)
+    assert predicted[3] == pytest.approx(0.8534776946355632, rel=1e-12)  # no verdict
+    assert predicted[119] == pytest.approx(0.8102197920058224, rel=1e-12)
+    assert sum(predicted) / len(predicted) * 100 == pytest.approx(
+        74.50720417165847, rel=1e-12
+    )
+    lc_se = clustered_stderr([[p] for p in predicted])
+    assert lc_se is not None and lc_se * 100 == pytest.approx(
+        0.8016980389723597, rel=1e-9
+    )
+
+
+def test_instruction_difficulty_checks_the_official_layout() -> None:
+    from custom_eval.benchmarks._lc_glm import instruction_difficulty, parse_gamed_rows
+
+    _, _, _, rows = _synthetic_lc_case(4)
+    gamed = parse_gamed_rows(rows)
+    assert instruction_difficulty(gamed, 4) == [
+        float(r["instruction_difficulty"]) for r in rows[:4]
+    ]
+    shuffled = parse_gamed_rows([rows[1], rows[0], *rows[2:]])
+    with pytest.raises(ValueError, match="indices 0, 1, 2"):
+        instruction_difficulty(shuffled, 4)
+    with pytest.raises(ValueError, match="True or False"):
+        parse_gamed_rows([{**rows[0], "not_gamed_baseline": "no"}])
+
+
+def _alpaca_sample(
+    i: int, epoch: int, preference: float | None, len_reference: int, len_model: int
+) -> object:
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    return EvalSample(
+        id=i,
+        epoch=epoch,
+        input=f"instruction {i}",
+        target="a" * len_reference,
+        output=ModelOutput.from_content("m", "b" * len_model),
+        scores={
+            "s": Score(
+                value={"win": 0.0 if preference is None else preference, "parsed": 1.0},
+                answer="b" * len_model,
+                metadata={
+                    "judge_call": {
+                        "preference": None if preference is None else 1 + preference
+                    }
+                },
+            )
+        },
+    )
+
+
+def _write_gamed(data_dir: Path, rows: list[dict[str, str]]) -> None:
+    import csv
+
+    path = data_dir / "tatsu-lab" / "alpaca_eval" / "df_gamed.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_alpaca_eval_metrics_one_and_two_repeats(tmp_path: Path) -> None:
+    from custom_eval.benchmarks import BuildContext
+    from custom_eval.benchmarks.alpaca_eval_tasks import alpaca_eval_metrics
+
+    preference, len_reference, len_model, rows = _synthetic_lc_case()
+    _write_gamed(tmp_path, rows)
+    ctx = BuildContext(tmp_path, None)
+    first = [
+        _alpaca_sample(i, 1, p, lr, lm)
+        for i, (p, lr, lm) in enumerate(
+            zip(preference, len_reference, len_model, strict=True)
+        )
+    ]
+    metrics, extra = alpaca_eval_metrics(ctx, [[s] for s in first], 1)  # type: ignore[list-item]
+    # alpaca_eval 0.6.6 on the same case
+    assert metrics["lc_win_rate"]["mean"] * 100 == pytest.approx(
+        74.50720417165847, rel=1e-12
+    )
+    assert metrics["lc_win_rate"]["stderr"] * 100 == pytest.approx(
+        0.8016980389723597, rel=1e-9
+    )
+    assert metrics["win_rate"]["mean"] * 100 == pytest.approx(
+        80.31150688559322, rel=1e-12
+    )
+    assert metrics["win_rate"]["stderr"] * 100 == pytest.approx(
+        1.65035220346042, rel=1e-9
+    )
+    assert extra == {"n_no_verdict": 2} and "per_repeat" not in metrics["win_rate"]
+
+    # a second repeat: ours always preferred, the first output without a verdict
+    second = [
+        _alpaca_sample(i, 2, None if i == 0 else 1.0, lr, lm)
+        for i, (lr, lm) in enumerate(zip(len_reference, len_model, strict=True))
+    ]
+    problems = [[a, b] for a, b in zip(first, second, strict=True)]
+    metrics, extra = alpaca_eval_metrics(ctx, problems, 2)  # type: ignore[arg-type]
+    win, lc = metrics["win_rate"], metrics["lc_win_rate"]
+    assert win["per_repeat"][0] == pytest.approx(0.8031150688559322, rel=1e-12)
+    assert win["per_repeat"][1] == 1.0
+    judged = [p for p in preference if p is not None]
+    assert win["mean"] == pytest.approx((sum(judged) + 119) / (len(judged) + 119))
+    assert lc["per_repeat"][0] == pytest.approx(0.7450720417165847, rel=1e-12)
+    assert lc["mean"] == pytest.approx(sum(lc["per_repeat"]) / 2)
+    assert extra == {"n_no_verdict": 3}
+
+
+def test_alpaca_eval2_build_reads_the_reference_outputs(tmp_path: Path) -> None:
+    from custom_eval.benchmarks import BuildContext
+    from custom_eval.benchmarks.alpaca_eval_tasks import _alpaca_eval2
+
+    path = tmp_path / "tatsu-lab" / "alpaca_eval" / "alpaca_eval_gpt4_baseline.json"
+    path.parent.mkdir(parents=True)
+    rows = [
+        {
+            "instruction": f" q{i}",
+            "output": f"r{i}",
+            "generator": "gpt4_1106_preview",
+            "dataset": "d",
+        }
+        for i in range(805)
+    ]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    task = _alpaca_eval2(BuildContext(tmp_path, None))
+    samples = list(task.dataset)
+    assert len(samples) == 805
+    assert (samples[7].id, samples[7].input, samples[7].target) == (7, " q7", "r7")
+    path.write_text(json.dumps(rows[:10]), encoding="utf-8")
+    with pytest.raises(ValueError, match="expected 805 instructions"):
+        _alpaca_eval2(BuildContext(tmp_path, None))
+
+
+def test_arena_hard_prompts_are_the_official_ones() -> None:
+    import hashlib
+
+    from custom_eval.benchmarks.arena_hard_tasks import (
+        JUDGE_CONFIG,
+        PROMPT_TEMPLATE,
+        SYSTEM_PROMPT,
+        VERDICT_PATTERN,
+    )
+
+    # sha256 of config/judge_config.yaml's system_prompt and prompt_template
+    # at Arena-Hard-Auto commit 2971e34
+    assert (
+        hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()
+        == "03f68010febd7a6405102ef882b4dd5a9700c56b2e1ff286d3b38f5d3a929bbf"
+    )
+    assert (
+        hashlib.sha256(PROMPT_TEMPLATE.encode()).hexdigest()
+        == "b0260904bc964e0d07d20581309c53fce4879159080fee42d8c91f8a80c48df4"
+    )
+    assert VERDICT_PATTERN.pattern == r"\[\[([AB<>=]+)\]\]"
+    sent = JUDGE_CONFIG.model_dump(exclude_none=True)
+    assert sent == {"temperature": 0.0, "max_tokens": 4096}
+
+
+@pytest.mark.parametrize(
+    "judgment,expected",
+    [
+        ("\nMy final verdict is tie: [[A=B]]", ("A=B", False)),
+        ("\n[[B>>A]] ... so [[B>>A]]", ("B>>A", False)),
+        ("\nNo label yet", (None, True)),
+        ("\n[[A>B]] or maybe [[B>A]]", (None, False)),
+        ("\n[A>B] single brackets", (None, True)),
+        ("\n[[A<B]]", ("A<B", False)),
+        ("\n[[a>b]]", (None, True)),
+    ],
+)
+def test_arena_hard_get_score(judgment: str, expected: tuple[str | None, bool]) -> None:
+    from custom_eval.benchmarks.arena_hard_tasks import get_score
+
+    assert get_score(judgment) == expected
+
+
+class _ScriptedArenaJudge:
+    """Stand-in for the Arena-Hard judge: replies from a script, recording requests.
+
+    `reply(model_is_a, attempt)` gives the judge's content; `model_is_a` says
+    whether the evaluated answer (which starts with "OURS") is assistant A.
+    """
+
+    name = "judge/model"
+
+    def __init__(self, reply: object) -> None:
+        self.reply = reply
+        self.requests: list[tuple[list[object], object]] = []
+
+    async def generate(self, input: list[object], config: object) -> object:
+        from inspect_ai.model import ModelOutput
+
+        self.requests.append((list(input), config))
+        prompt = input[1].text  # type: ignore[attr-defined]
+        answer_a = prompt.split("<|The Start of Assistant A's Answer|>\n", 1)[1]
+        attempt = sum(m.role == "assistant" for m in input)  # type: ignore[attr-defined]
+        return ModelOutput.from_content(
+            "judge",
+            self.reply(answer_a.startswith("OURS"), attempt),  # type: ignore[operator]
+        )
+
+
+async def test_arena_hard_judge_question_games_and_follow_up() -> None:
+    from custom_eval.benchmarks.arena_hard_tasks import (
+        FOLLOW_UP,
+        JUDGE_CONFIG,
+        PROMPT_TEMPLATE,
+        SYSTEM_PROMPT,
+        judge_question,
+    )
+
+    # game 1 (baseline as A): no label, then a strong win for ours after the
+    # follow-up; game 2 (ours as A): slightly better for ours at once
+    def reply(model_is_a: bool, attempt: int) -> str:
+        if model_is_a:
+            return "Mine is ... My final verdict: [[A>B]]"
+        return "Thinking about it..." if attempt == 0 else "Final: [[B>>A]]"
+
+    judge = _ScriptedArenaJudge(reply)
+    value, games = await judge_question(judge, "Q {x}", "OURS r", "BASE r")  # type: ignore[arg-type]
+    assert value == {"wins": 4.0, "battles": 4.0}
+    first, second = games
+    assert (first["answer_a"], first["answer_b"], second["answer_a"]) == (
+        "baseline",
+        "model",
+        "model",
+    )
+    assert (
+        first["verdict"] == "B>>A"
+        and first["winner"] == "model"
+        and first["weight"] == 3
+    )
+    assert first["judgment"] == "\nThinking about it...\nFinal: [[B>>A]]"
+    assert [a["judge_output"] for a in first["attempts"]] == [
+        "Thinking about it...",
+        "Final: [[B>>A]]",
+    ]
+    assert (
+        second["verdict"] == "A>B"
+        and second["winner"] == "model"
+        and second["weight"] == 1
+    )
+    # requests: the official system prompt and template, the follow-up turn
+    # only after a judgment without label, and only temperature/max_tokens
+    follow_up = [r for r in judge.requests if len(r[0]) == 4]
+    ((messages, _),) = follow_up
+    assert [m.role for m in messages] == ["system", "user", "assistant", "user"]  # type: ignore[attr-defined]
+    assert messages[0].text == SYSTEM_PROMPT  # type: ignore[attr-defined]
+    assert messages[1].text == PROMPT_TEMPLATE.format(  # type: ignore[attr-defined]
+        question_1="Q {x}", answer_1="BASE r", answer_2="OURS r"
+    )
+    assert messages[2].text == "Thinking about it..."  # type: ignore[attr-defined]
+    assert messages[3].text == FOLLOW_UP  # type: ignore[attr-defined]
+    assert all(config is JUDGE_CONFIG for _, config in judge.requests)
+    assert len(judge.requests) == 3
+
+    # two different labels: no verdict and no follow-up; a tie counts 1/2
+    judge = _ScriptedArenaJudge(lambda a, n: "[[A>B]] no, [[B>A]]" if a else "[[A=B]]")
+    value, games = await judge_question(judge, "Q", "OURS", "BASE")  # type: ignore[arg-type]
+    assert value == {"wins": 0.5, "battles": 1.0}
+    assert [g["winner"] for g in games] == ["tie", None]
+    assert len(judge.requests) == 2
+
+
+def test_bradley_terry_win_rate_matches_show_result() -> None:
+    from custom_eval.benchmarks.arena_hard_tasks import bradley_terry_win_rate
+
+    winners = ["model"] * 10 + ["tie"] * 5 + ["baseline"] * 7 + ["model"] * 3
+    # Arena-Hard-Auto 2971e34 compute_mle_elo + predict_win_rate on these battles
+    assert bradley_terry_win_rate(winners) == pytest.approx(
+        0.6199999999993273, rel=1e-9
+    )
+    # for one model it equals (wins + ties / 2) / battles
+    assert bradley_terry_win_rate(winners) == pytest.approx((13 + 2.5) / 25, abs=1e-9)
+    assert bradley_terry_win_rate(["model", "model"]) == 1.0
+    assert bradley_terry_win_rate(["baseline"]) == 0.0
+    assert bradley_terry_win_rate(["tie"]) == pytest.approx(0.5)
+    assert bradley_terry_win_rate([]) is None
+
+
+def test_arena_hard_metrics_counts_weighted_battles() -> None:
+    from custom_eval.benchmarks.arena_hard_tasks import arena_hard_metrics
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    def sample(uid: str, epoch: int, games: list[tuple[str | None, int]]) -> EvalSample:
+        return EvalSample(
+            id=uid,
+            epoch=epoch,
+            input="q",
+            target="t",
+            output=ModelOutput.from_content("m", "r"),
+            scores={
+                "s": Score(
+                    value={"wins": 0.0, "battles": 0.0},
+                    metadata={"games": [{"winner": w, "weight": n} for w, n in games]},
+                )
+            },
+        )
+
+    problems = [
+        [
+            sample("a", 1, [("model", 3), ("tie", 1)]),
+            sample("a", 2, [("model", 1), (None, 0)]),
+        ],
+        [
+            sample("b", 1, [("baseline", 1), ("baseline", 3)]),
+            sample("b", 2, [(None, 0), (None, 0)]),
+        ],
+        [
+            sample("c", 1, [(None, 0), (None, 0)]),
+            sample("c", 2, [(None, 0), (None, 0)]),
+        ],
+    ]
+    metrics, extra = arena_hard_metrics(_CTX, problems, 2)
+    win = metrics["win_rate"]
+    # (3 + 0.5 + 1) wins of 9 battles; problem c has none
+    assert win["mean"] == pytest.approx(4.5 / 9, abs=1e-7)
+    assert win["per_repeat"] == [pytest.approx(3.5 / 8, abs=1e-7), 1.0]
+    assert win["stderr"] == pytest.approx(ratio_stderr([4.5, 0.0], [5.0, 4.0]))
+    assert extra == {"n_no_verdict": 7}
+
+
+def test_arena_hard_v01_build_joins_the_baseline(tmp_path: Path) -> None:
+    from custom_eval.benchmarks import BuildContext
+    from custom_eval.benchmarks.arena_hard_tasks import _arena_hard_v01
+
+    root = tmp_path / "lmarena-ai" / "arena-hard-auto" / "data" / "arena-hard-v0.1"
+    (root / "model_answer").mkdir(parents=True)
+    uids = [f"u{i:03d}" for i in range(500)]
+    with open(root / "question.jsonl", "w", encoding="utf-8") as f:
+        for uid in uids:
+            f.write(
+                json.dumps(
+                    {"uid": uid, "category": "arena-hard-v0.1", "prompt": f"P {uid}"}
+                )
+                + "\n"
+            )
+    with open(root / "model_answer" / "gpt-4-0314.jsonl", "w", encoding="utf-8") as f:
+        for uid in reversed(uids):
+            answer = {"answer": f"A {uid}"}
+            messages = [
+                {"role": "user", "content": f"P {uid}"},
+                {"role": "assistant", "content": answer},
+            ]
+            f.write(
+                json.dumps({"uid": uid, "model": "gpt-4-0314", "messages": messages})
+                + "\n"
+            )
+    samples = list(_arena_hard_v01(BuildContext(tmp_path, None)).dataset)
+    assert [s.id for s in samples] == uids
+    assert (samples[42].input, samples[42].target) == ("P u042", "A u042")
+
+
+def test_no_thinking_switch_is_looked_up_by_model_name() -> None:
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.judge import NO_THINKING, judge_model_name, no_thinking_switch
+
+    switch = {"chat_template_kwargs": {"thinking_mode": "chat"}}
+    assert no_thinking_switch("deepseek-ai/DeepSeek-V4.1-Flash", ["x"]) == switch
+    assert no_thinking_switch("/models/DeepSeek-V4.1-Flash/", ["x"]) == switch
+    assert judge_model_name("Qwen3.8-27B") == "Qwen3.8-27B"
+    assert NO_THINKING["Qwen3.8-27B"] == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    # Qwen3.8-2.4T-A95B's template refuses enable_thinking: false
+    with pytest.raises(ConfigError, match="no known way to turn it off"):
+        no_thinking_switch("Qwen/Qwen3.8-2.4T-A95B", ["alpaca_eval2"])
+    # only AlpacaEval needs the judge's thinking off; both new benchmarks send
+    # only their official request parameters, hh the config's judge sampling
+    assert BENCHMARKS["alpaca_eval2"].judge_no_thinking
+    assert not BENCHMARKS["arena_hard_v01"].judge_no_thinking
+    assert (
+        BENCHMARKS["alpaca_eval2"].judge
+        == BENCHMARKS["arena_hard_v01"].judge
+        == "official"
+    )
+    assert BENCHMARKS["hh_helpful_winrate"].judge == "sampling"
+
+
+def test_alpaca_eval_with_an_unknown_judge_stops_before_anything_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rich.console import Console
+
+    from custom_eval import cli
+
+    data = tmp_path / "data" / "tatsu-lab" / "alpaca_eval"
+    data.mkdir(parents=True)
+    rows = [{"instruction": f"q{i}", "output": f"r{i}"} for i in range(805)]
+    (data / "alpaca_eval_gpt4_baseline.json").write_text(
+        json.dumps(rows), encoding="utf-8"
+    )
+    _write_gamed(tmp_path / "data", _synthetic_lc_case(805)[3])
+    monkeypatch.setattr(cli, "resolve_model_id", lambda url, model: "policy/model")
+    monkeypatch.setattr(cli, "judge_model_id", lambda judge: "org/Some-Thinking-Judge")
+    config = validate_config(
+        _config(
+            benchmarks=["alpaca_eval2"],
+            data_dir=str(tmp_path / "data"),
+            output_dir=str(tmp_path / "out"),
+            judge={"url": "http://judge:8000"},
+        )
+    )
+    # raised before the run folder exists, so before any request
+    with pytest.raises(ConfigError, match="no known way to turn it off"):
+        cli.run(config, None, Console())
+    assert not (tmp_path / "out").exists()
+
+
+def test_print_table_alpaca_and_arena_rows() -> None:
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import print_table
+
+    def entry(mean: float | None, stderr: float | None) -> dict[str, float | None]:
+        return {"mean": mean, "stderr": stderr}
+
+    alpaca = {
+        "benchmark": "alpaca_eval2",
+        "status": "success",
+        "repeats": 1,
+        "n_problems": 805,
+        "format_rate": None,
+        "truncation_rate": 0.01,
+        "metrics": {
+            "lc_win_rate": entry(0.4512, 0.0081),
+            "win_rate": entry(0.4021, 0.0153),
+        },
+    }
+    arena = {
+        "benchmark": "arena_hard_v01",
+        "status": "success",
+        "repeats": 1,
+        "n_problems": 500,
+        "format_rate": None,
+        "truncation_rate": 0.0,
+        "metrics": {"win_rate": entry(0.379, 0.0202)},
+    }
+    console = Console(record=True, width=200)
+    print_table([alpaca, arena], BENCHMARKS, console)
+    lines = console.export_text().splitlines()
+
+    def cells(name: str) -> list[str]:
+        line = next(line for line in lines if f" {name} " in line)
+        return [cell.strip() for cell in line.split("│") if cell.strip()]
+
+    # the Score of AlpacaEval 2 is its length-controlled win rate
+    assert cells("alpaca_eval2") == [
+        "alpaca_eval2",
+        "45.12 ± 0.81",
+        "40.21 ± 1.53",
+        "45.12 ± 0.81",
+        "-",
+        "-",
+        "1.0",
+        "805",
+        "1",
+    ]
+    assert cells("arena_hard_v01") == [
+        "arena_hard_v01",
+        "37.90 ± 2.02",
+        "37.90 ± 2.02",
+        "-",
+        "-",
+        "-",
+        "0.0",
+        "500",
+        "1",
+    ]
+    # a win rate without any verdict shows "-"
+    alpaca["metrics"]["win_rate"] = entry(None, None)  # type: ignore[index]
+    console = Console(record=True, width=200)
+    print_table([alpaca], BENCHMARKS, console)
+    lines = console.export_text().splitlines()
+    assert cells("alpaca_eval2")[2] == "-"

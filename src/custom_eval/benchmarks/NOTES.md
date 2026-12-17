@@ -943,12 +943,252 @@ formats, through the CLI on mock servers.
   the win-rate table. Its aime24 results equal an aime24-only run's, and that
   run's accuracy table equals main's code's, character for character.
 
+### alpaca_eval2
+`tatsu-lab/alpaca_eval` on the Hub:
+- `alpaca_eval_gpt4_baseline.json`: 805 instructions with GPT-4 Turbo's outputs
+  (`gpt4_1106_preview`), the reference;
+- `df_gamed.csv`: 1,610 rows, GPT-4 Turbo told to be verbose (rows 0..804) or
+  concise (rows 805..1609), judged by GPT-4 Turbo, with each instruction's
+  difficulty.
+
+**What is scored.** The judging and metrics of alpaca_eval 0.6.6 (annotator
+`weighted_alpaca_eval_gpt4_turbo`, `get_length_controlled_winrate` with
+`length_controlled_v1`), ported without pandas, patsy or alpaca_eval itself.
+The run's judge replaces GPT-4 Turbo. Code: `alpaca_eval_tasks.py`,
+`_lc_glm.py`.
+
+User decisions (2026-12-17):
+- **Scope.** Implement AlpacaEval 2 like BPO (arXiv 2505.19601, §4.2: 805
+  examples, LC and raw win rate, "the library configurations ... used in
+  SimPO") with the suite's judge, following the official implementation.
+- **Thinking.** "Explicitly pass disabling think to the judge." If the judge
+  cannot disable thinking, AlpacaEval is not judged and the error propagates,
+  so the run crashes.
+- **The switch.** Found by a dictionary lookup on the judge's model name
+  (`custom_eval.judge.NO_THINKING`).
+- **Dependency.** scikit-learn is added so the LC fit is the official code
+  path.
+
+What follows from the official code:
+- **Prompt.** `alpaca_eval_clf.txt`, verbatim (its sha256 is pinned in a test).
+  It is filled like `make_prompts`: the first `{instruction}`, `{output_1}`,
+  then `{output_2}` replaced in turn, so a value holding a later placeholder
+  is filled too. Then it is stripped and split like `prompt_to_chatml`
+  (system + user, each stripped).
+- **Swap coin.** `random.Random("is_switched_outputs" + instruction + "0")`
+  (`RandomSwitchTwoColumnsProcessor`, annotator seed 0). It depends on the
+  instruction only.
+- **Request.** `max_tokens: 1`, `temperature: 1`, `top_p: 1` (the default of
+  alpaca_eval's OpenAI helper), `logprobs`, `top_logprobs: 5`, and no seed.
+  The verdict is the first generated token, which is why thinking has to be
+  off.
+- **Preference.** 2 − P(m) / (P(m) + P(M)) over the top 5 (exact tokens; a
+  token listed twice counts its last logprob), mapped back with 3 − x when
+  swapped.
+  - Identical outputs get 1.5 without a call.
+  - No `m`/`M` among the top 5 means no verdict: the row is left out of WR and
+    kept in LC. There is no retry: upstream stores the row as missing.
+- **Metrics.** WR = mean(preference − 1) with SE = sem. LC = the mean of the
+  fit's predictions at zero length difference over all instructions, and LC SE
+  = their sem.
+- **LC fit.**
+  - The `df_gamed` rows come first (weight 0.2 / 2, model flag 0), then the
+    model's rows in dataset order (weight 1); rows without a verdict are
+    dropped after that.
+  - The design is [tanh(std_delta_len), instruction_difficulty, model flag],
+    with no intercept. `std_delta_len` = (len(reference) − len(output)) in
+    characters, over its ddof-1 std across all instructions.
+  - Soft labels by row duplication; L1 `LogisticRegressionCV` (liblinear,
+    GroupKFold 5, the continuous log-loss scorer, `random_state=123`).
+  - The difficulty comes from `df_gamed`'s first row per index, by row
+    position. The code checks that rows 0..804 hold indices 0..804, so this
+    can never silently differ from upstream.
+- **Headline.** LC, alpaca_eval's sort key for AlpacaEval 2.
+
+Not specified, chosen (**unreviewed**):
+- **Names.** `alpaca_eval2`, `alpaca_eval_tasks.py`, `_lc_glm.py`.
+- **Dictionary lookup.** The key is the served model id without any path
+  prefix.
+  - Initial entries: DeepSeek-V4.1-Flash, -1017 and -1214
+    (`thinking_mode: chat`); Qwen3.5-27B, Qwen3.5-35B-A3B, Qwen3.6-27B(-FP8),
+    Qwen3.6-35B-A3B(-FP8), Qwen3.8-27B(-FP8) and Qwen3.8-Flash-Next(-FP8)
+    (`enable_thinking: false`).
+  - Each was checked against the model's `chat_template.jinja` on the Hub on
+    2026-12-17. Qwen3.8-2.4T-A95B is left out: its template raises on
+    `enable_thinking: false`.
+- **Where the crash happens.** The lookup runs in `cli.run()` when the judge is
+  connected, after the datasets are checked and before the run folder exists.
+- **Reasoning guard.** A judge reply that carries reasoning raises:
+  `ContentReasoning`, or `<think>`/`</think>` in the content or the generated
+  token. The sample errors and, after Inspect's retries, `alpaca_eval2` ends
+  as `error` while the other benchmarks continue. A server whose reasoning
+  parser moves the one-token answer into `reasoning_content` trips it too.
+- **Judge connection.** A second judge connection without the config's
+  sampling (`Benchmark.judge = "official"`), with the switch as the per-call
+  `extra_body`.
+- **Text.** Responses are stripped, as in hh_helpful_winrate. The reference is
+  used verbatim.
+- **Repeats.**
+  - Each repeat is one official evaluation with its own LC fit.
+  - The means are over (problem, repeat) pairs and `per_repeat` is added.
+  - The stderr is clustered by problem. WR's is the ratio stderr over problems
+    with at least one verdict, which equals alpaca_eval's SE with one repeat.
+- **Judge replies without logprobs.** A reply without logprobs (e.g. a
+  context-length error returned as content) is no verdict. alpaca_eval would
+  stop the whole evaluation there.
+- **Output fields.** `n_no_verdict` is reported. alpaca_eval's other
+  leaderboard columns (discrete win rate, n_wins, n_draws, avg_length) are
+  not.
+- **Benchmark-level metrics.** These go through a new `Benchmark.aggregate`
+  hook; the stderr helpers moved to `custom_eval/stats.py` so benchmarks can
+  use them.
+- **scikit-learn pinned to 1.7.2.** The official code runs on it unchanged and
+  without warnings. 1.8 and 1.9 give the same numbers with FutureWarnings
+  (`penalty` deprecated), and in 1.10 the official code fails (`penalty`
+  removed).
+
+Deviations from the official evaluation:
+- **Judge.** The run's open-weight judge with its thinking off, not GPT-4
+  Turbo (`gpt-4-1106-preview`).
+- **LC regularization rows.** They and the instruction difficulties were
+  estimated with GPT-4 Turbo. alpaca_eval uses them for every annotator, so
+  the suite does too, but they do not describe the run's judge.
+- **Policy.** The user's system prompt and sampling. BPO followed SimPO's
+  decoding settings and templates.
+
+Verified 2026-12-17:
+- **Reference code.** Upstream ran in a scratch venv with alpaca_eval 0.6.6
+  from PyPI and scikit-learn 1.7.2.
+- **Published annotations.** Four leaderboard models
+  (`results/<model>/weighted_alpaca_eval_gpt4_turbo/annotations.json`:
+  Meta-Llama-3-8B-Instruct, Qwen2-72B-Instruct, gpt-4o-2024-05-13,
+  Mistral-7B-Instruct-v0.2).
+  - Our swap coin and parser applied to the stored judge replies (top-5
+    logprobs) reproduce all 3,206 stored preferences, to the files'
+    10-decimal rounding. 14 identical outputs carry 1.5 without a reply.
+  - Our aggregate gives alpaca_eval's WR, SE, LC and LC SE to the last one or
+    two digits. Llama-3-8B: LC 22.976638356246678, WR 22.56990260931677.
+  - The leaderboard CSV shipped with alpaca_eval holds slightly different LCs
+    for some (22.92 vs 22.98 for Llama-3-8B, 57.46 vs 57.54 for gpt-4o).
+    Observation only: the current official code on the published annotations
+    gives ours, so the CSV comes from an earlier computation.
+- **Synthetic runs.** Four runs, with 0 to 300 rows without a verdict, gave
+  per-instruction LC predictions bit-identical to upstream's. The tests pin a
+  synthetic case's official LC 74.50720417165847 and WR 80.31150688559322.
+- **End-to-end, through the CLI on mock vLLM servers.** The real files, 2
+  repeats, together with arena_hard_v01 and hh_helpful_winrate.
+  - 1,604 judge requests (1,610 minus 6 identical outputs), each [system,
+    user] with exactly the official parameters plus
+    `chat_template_kwargs: {thinking_mode: chat}`.
+  - Every recorded preference matches the mock judge's intent through the
+    swap.
+  - LC and WR per repeat equal alpaca_eval's `get_length_controlled_winrate`
+    run on `output_raw`.
+- **Failure cases.**
+  - A judge not in `NO_THINKING`: exit 2, no request, no run folder.
+  - A judge ignoring the switch: `alpaca_eval2` is `error` with the reason,
+    arena_hard_v01 succeeds, exit 1.
+  - `kill -9` and resume: `output_raw` byte-identical to the uninterrupted
+    run. Resuming the finished run sent no request.
+
+### arena_hard_v01
+`lmarena-ai/arena-hard-auto` on the Hub:
+- `data/arena-hard-v0.1/question.jsonl`: 500 prompts (`uid`, `prompt`);
+- `data/arena-hard-v0.1/model_answer/gpt-4-0314.jsonl`: the baseline (answer =
+  `messages[-1].content.answer`), joined by uid.
+
+The order is the question file's, and the sample id is the uid.
+
+**What is scored.** Arena-Hard-Auto v0.1's judging and score (commit `2971e34`
+of the repository now at `Arena-OSS/arena-hard-auto`), ported. The run's judge
+replaces GPT-4 Turbo. Code: `arena_hard_tasks.py`.
+
+User decisions (2026-12-17):
+- **Scope.** Implement Arena-Hard like BPO (§4.2: 500 queries, GPT-4 Turbo as
+  judge, GPT-4-0314 as the opponent) with the suite's judge, following the
+  official implementation.
+- **Metric.** As in the paper: the win rate only (BPO's Table 6). The user
+  first asked for length-controlled and raw win rates; after hearing that
+  Arena-Hard's length control is relative to the other models in its fit
+  (about the plain win rate for one model alone), they answered "implement
+  like this paper".
+
+What follows from the official code:
+- **Prompts.** The system prompt and template of `config/judge_config.yaml`,
+  verbatim, filled with `str.format`.
+- **Games.** Game 1 has the baseline as A, game 2 has the model as A.
+- **Request.** `temperature: 0` and `max_tokens: 4096`, nothing else, so no
+  thinking setting is sent: the judge thinks or not by its server's default.
+  This follows the user's rule to follow the official implementation.
+- **Verdict.** Upstream `get_score`: exactly one distinct
+  `\[\[([AB<>=]+)\]\]` label, case-sensitive.
+  - Up to 2 attempts, with the follow-up turn when there is no label at all.
+  - The judgment accumulates `"\n" + output` per attempt.
+- **Battles.** `get_battles_from_row`: `>>` counts 3 times, `>` once, `=` is a
+  tie; any other label or none gives nothing.
+- **Score.** `compute_mle_elo` (duplicated battles, a tie as one win each,
+  `LogisticRegression(fit_intercept=False, penalty=None, tol=1e-8)`) and
+  `predict_win_rate`, without the display rounding. For one model this equals
+  (weighted wins + ties / 2) / weighted battles.
+
+Not specified, chosen (**unreviewed**):
+- **Name.** `arena_hard_v01`.
+- **Text read for the verdict.** The judge's final content, reasoning
+  excluded; upstream reads `message.content`. A reply with only reasoning
+  counts as empty text, where upstream would fail on `None`.
+- **One winner for every battle.** The win rate is 1 or 0. Fit alone, the
+  official fit has no finite solution and stops with an error; on the joint
+  leaderboard it tends to that limit.
+- **Uncertainty.** The stderr is the ratio stderr clustered by prompt,
+  leaving out prompts without a battle. Upstream's 95% bootstrap interval is
+  not reported.
+- **Repeats.** The mean is fit on all repeats' battles; `per_repeat` is the
+  fit per repeat.
+- **Output fields.** `n_no_verdict` (games without a battle) is reported.
+  Upstream's average token count (tiktoken) is not.
+- **Text.** Responses are stripped.
+
+Deviations from the official evaluation:
+- **Judge.** The run's judge, not `gpt-4-1106-preview`. If its default thinks,
+  `max_tokens: 4096` covers thinking and verdict. A judge cut off in its
+  reasoning returns no label, gets the follow-up turn, and may end without a
+  verdict.
+- **Policy.** The user's system prompt and sampling.
+
+Verified 2026-12-17:
+- **Reference code.** `gen_judgment.py`, `show_result.py`, `utils_math.py` and
+  `config/judge_config.yaml` at `2971e34`. The prompts' sha256 are pinned in
+  tests.
+- **Prompt fill.** Our template fill equals the `user_prompt` of all 1,000
+  published games of gpt-4-0613, in both orders.
+- **Published GPT-4 Turbo judgments.** Four models
+  (`data/arena-hard-v0.1/model_judgment/gpt-4-1106-preview/`: gpt-4-0613,
+  llama-3-8b-instruct, claude-3-haiku-20240307, gpt-4o-mini-2024-07-18).
+  - `get_score` re-reads all 2,000 stored judgments to their stored labels.
+  - Our score equals the official single-model fit to every printed digit,
+    and the official joint fit within 5e-9: 37.90, 20.56, 41.47 and 74.94,
+    the leaderboard's values.
+- **End-to-end** (the run above).
+  - 2,064 judge requests (2,000 games plus 64 follow-ups), each with exactly
+    `temperature: 0.0` and `max_tokens: 4096`. Follow-ups are
+    [system, user, assistant, user].
+  - Decoy labels in `reasoning_content` were never read.
+  - Win rates per repeat and pooled equal `show_result.py`'s on `output_raw`.
+  - An arena-only run with a judge not in `NO_THINKING` runs (exit 0).
+
 ## LLM judge
 
-Status, as of 2026-12-01:
-- `hh_helpful_winrate` uses the judge. `judge:` in the run config holds
-  `url`, `model` and `sampling`; `custom_eval.judge` connects it and binds it
-  as the model role `judge`.
+Status, as of 2026-12-17:
+- `hh_helpful_winrate`, `alpaca_eval2` and `arena_hard_v01` use the judge.
+  `judge:` in the run config holds `url`, `model` and `sampling`.
+  `custom_eval.judge` connects it and binds it as the model role `judge`.
+- Each benchmark says how (`Benchmark.judge`):
+  - `sampling` (hh_helpful_winrate) connects it with the config's `sampling`;
+  - `official` (alpaca_eval2, arena_hard_v01) connects it without, so each
+    request carries only the official parameters.
+- `alpaca_eval2` needs the judge's thinking off (`judge_no_thinking`). The
+  switch comes from `NO_THINKING`, looked up by model name; a judge not there
+  stops the run (user decision 2026-12-17, see alpaca_eval2).
 - The single-answer grading that existed before was never used and was removed
   on 2026-12-01. It was a `{question}`/`{response}`/`{target}` template,
   verdict markers and a verdict-to-score map.
@@ -969,9 +1209,12 @@ User decisions (2026-11-24):
   sampled answer. Decide from what others do when an open-weight judge is used,
   at implementation time. Resolved for `hh_helpful_winrate` (2026-11-30): a
   sampled answer, thinking allowed, only `More helpful: X` read from the final
-  content.
+  content. Resolved for `alpaca_eval2` (2026-12-17): the official one-token
+  logprob verdict, with the judge's thinking explicitly off. Resolved for
+  `arena_hard_v01` (2026-12-17): the official sampled judgment with its label.
 
-AlpacaEval 2.0 facts collected 2026-11-23 (`tatsu-lab/alpaca_eval`, GitHub):
+AlpacaEval 2.0 facts collected 2026-11-23 (`tatsu-lab/alpaca_eval`, GitHub;
+the implemented details, checked against the code, are under alpaca_eval2):
 - Official judge prompt: a fixed system + user message template,
   `src/alpaca_eval/evaluators_configs/alpaca_eval_clf_gpt4_turbo/alpaca_eval_clf.txt`.
   It shows the instruction and two outputs labelled `m` and `M` and asks for the
