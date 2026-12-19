@@ -827,6 +827,59 @@ async def test_score_pool_math500_extra_targets_accept_and_reject() -> None:
         assert (await _check(answer, (gold, *extra)))[0] is False, answer
 
 
+async def test_score_pool_minerva_and_olympiadbench_extra_targets() -> None:
+    from custom_eval._score_pool import configure_score_workers
+    from custom_eval.benchmarks._math import _check, _validate_targets
+    from custom_eval.benchmarks.math_tasks import (
+        MINERVA_MATH_EXTRA_TARGETS,
+        OLYMPIADBENCH_EXTRA_TARGETS,
+    )
+
+    configure_score_workers(2)
+    tables = {
+        "minerva": MINERVA_MATH_EXTRA_TARGETS,
+        "olympiad": OLYMPIADBENCH_EXTRA_TARGETS,
+    }
+    # two golds that do not parse alone: the extras make the targets parse
+    for gold in ("E_{1},E_{2}", "$t(0,4]$"):
+        with pytest.raises(ValueError):
+            await _validate_targets((gold,))
+    for table in tables.values():
+        for gold, extra in table.values():
+            targets = (gold, *extra)
+            await _validate_targets(targets)
+            for answer in extra:
+                assert (await _check(answer, targets))[:2] == (True, "correct"), answer
+    # the correct answer as a model writes it, rejected by the gold alone
+    right = {
+        ("minerva", "5"): "\\sin^{-1}\\left(\\frac{10}{13}\\right)",
+        (
+            "minerva",
+            "72",
+        ): "x(t) = x_0 \\cos(\\omega t) + \\frac{\\dot{x}_0}{\\omega} \\sin(\\omega t)",
+        ("minerva", "269"): "E_1, E_2",
+        ("olympiad", "2045"): "t \\in (0, 4]",
+        ("olympiad", "2950"): "(-6, 6), (2, 6)",
+    }
+    # wrong answers stay wrong: another function, x_0 for its derivative, one
+    # result of two, an open interval, a missing or swapped element
+    wrong = {
+        ("minerva", "5"): "\\arccos\\left(\\frac{10}{13}\\right)",
+        (
+            "minerva",
+            "72",
+        ): "x_0 \\cos(\\omega t) + \\frac{x_0}{\\omega} \\sin(\\omega t)",
+        ("minerva", "269"): "E_1",
+        ("olympiad", "2045"): "(0,4)",
+        ("olympiad", "1664"): "69",
+        ("olympiad", "2349"): "8, 221",
+    }
+    for cases, correct in ((right, True), (wrong, False)):
+        for (benchmark, sample_id), answer in cases.items():
+            gold, extra = tables[benchmark][sample_id]
+            assert (await _check(answer, (gold, *extra)))[0] is correct, answer
+
+
 @pytest.mark.parametrize(
     "completion,strict,lenient,format_followed",
     [
@@ -945,57 +998,71 @@ def test_math500_build_applies_extra_targets(tmp_path: Path) -> None:
 
 def test_minerva_math_and_olympiadbench_read_deepmaths_files(tmp_path: Path) -> None:
     # the columns DeepMath's uni_eval.py reads: problem/answer for Minerva,
-    # question/final_answer (a one-element list) for OlympiadBench
+    # question/final_answer (a one-element list) for OlympiadBench; the
+    # problems of the extra-target tables get their extras
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     from custom_eval.benchmarks import BENCHMARKS, BuildContext
+    from custom_eval.benchmarks.math_tasks import (
+        MINERVA_MATH_EXTRA_TARGETS,
+        OLYMPIADBENCH_EXTRA_TARGETS,
+    )
 
-    def write(repo_id: str, rows: list[dict[str, object]]) -> None:
+    def write(repo_id: str, rows: list[dict[str, object]]) -> BuildContext:
         path = tmp_path / repo_id / "data" / "test-00000-of-00001.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist(rows), path)
+        return BuildContext(tmp_path, None)
 
-    write(
-        "zwhe99/simplerl-minerva-math",
-        [
-            {
-                "problem": "p0",
-                "solution": "\\boxed{1.6}",
-                "type": "c",
-                "idx": 0,
-                "answer": "1.6",
-            },
-            {
-                "problem": "p1",
-                "solution": "\\boxed{4.5e33}",
-                "type": "c",
-                "idx": 1,
-                "answer": "4.5e33",
-            },
-        ],
-    )
-    olympiad = [
-        {"id": 1606, "question": "q0", "context": None, "final_answer": ["2"]},
-        {"id": 1618, "question": "q1", "context": None, "final_answer": ["$(1,8,19)$"]},
-    ]
-    write("zwhe99/simplerl-OlympiadBench", olympiad)
-    ctx = BuildContext(tmp_path, None)
+    def minerva_row(idx: int, answer: str) -> dict[str, object]:
+        return {
+            "problem": f"p{idx}",
+            "solution": f"\\boxed{{{answer}}}",
+            "type": "c",
+            "idx": idx,
+            "answer": answer,
+        }
 
-    minerva = list(BENCHMARKS["minerva_math"].build(ctx).dataset)
-    assert [(s.id, s.input, s.target) for s in minerva] == [
-        ("0", "p0", "1.6"),
-        ("1", "p1", "4.5e33"),
+    def olympiad_row(row_id: int, answers: list[str]) -> dict[str, object]:
+        return {
+            "id": row_id,
+            "question": f"q{row_id}",
+            "context": None,
+            "final_answer": answers,
+        }
+
+    minerva = [minerva_row(0, "1.6")]
+    minerva += [
+        minerva_row(int(i), g) for i, (g, _) in MINERVA_MATH_EXTRA_TARGETS.items()
     ]
+    ctx = write("zwhe99/simplerl-minerva-math", minerva)
+    samples = {s.id: s for s in BENCHMARKS["minerva_math"].build(ctx).dataset}
+    assert (samples["0"].input, samples["0"].target) == ("p0", "1.6")
+    assert samples["269"].target == ["E_{1},E_{2}", "E_1,E_2"]
+    write("zwhe99/simplerl-minerva-math", [*minerva[:-1], minerva_row(269, "E")])
+    with pytest.raises(ValueError):  # a gold changed under the table
+        BENCHMARKS["minerva_math"].build(ctx)
+    write("zwhe99/simplerl-minerva-math", minerva[:-1])
+    with pytest.raises(ValueError):  # an id of the table is gone
+        BENCHMARKS["minerva_math"].build(ctx)
+
+    olympiad = [olympiad_row(1606, ["2"]), olympiad_row(1618, ["$(1,8,19)$"])]
+    olympiad += [
+        olympiad_row(int(i), [g]) for i, (g, _) in OLYMPIADBENCH_EXTRA_TARGETS.items()
+    ]
+    ctx = write("zwhe99/simplerl-OlympiadBench", olympiad)
     task = BENCHMARKS["olympiadbench"].build(ctx)
     assert task.name == "olympiadbench"
-    assert [(s.id, s.input, s.target) for s in task.dataset] == [
-        ("1606", "q0", "2"),
-        ("1618", "q1", "$(1,8,19)$"),
-    ]
-    olympiad[1]["final_answer"] = ["1", "2"]
-    write("zwhe99/simplerl-OlympiadBench", olympiad)
+    samples = {s.id: s for s in task.dataset}
+    assert (samples["1606"].input, samples["1606"].target) == ("q1606", "2")
+    assert samples["1618"].target == "$(1,8,19)$"
+    assert samples["1664"].target == ["$69$,$84$", "69,84"]
+    write("zwhe99/simplerl-OlympiadBench", [olympiad_row(1606, ["1", "2"])])
     with pytest.raises(ValueError):  # DeepMath asserts one gold answer
+        BENCHMARKS["olympiadbench"].build(ctx)
+    write("zwhe99/simplerl-OlympiadBench", olympiad[:-1])
+    with pytest.raises(ValueError):  # an id of the table is gone
         BENCHMARKS["olympiadbench"].build(ctx)
 
 

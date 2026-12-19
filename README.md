@@ -257,7 +257,7 @@ leniently, and has a single score (see [VMLU](#vmlu-vmlu-vmlu_dev-vmlu_valid)).
 
 | Benchmarks | User message | How it is checked |
 |---|---|---|
-| math (all) | the problem, verbatim | Inspect's math equivalence checker (sympy): `\frac{17}{2}` = `8.5`, roots in any order, `74` = `74^\circ`. For 9 MATH-500 problems whose gold answer is written in a way the checker misreads, a plain form also counts, e.g. `204` for `204_5` ("express in base 5"); the list is in `NOTES.md` |
+| math (all) | the problem, verbatim | Inspect's math equivalence checker (sympy): `\frac{17}{2}` = `8.5`, roots in any order, `74` = `74^\circ`. For problems whose gold answer is written in a way the checker misreads, a plain form also counts: 9 MATH-500 problems, e.g. `204` for `204_5` ("express in base 5"), 3 Minerva Math problems, e.g. `\arcsin\left(\frac{10}{13}\right)` for `np.arcsin(10/13)`, and 7 OlympiadBench problems, e.g. `69,84` for `$69$,$84$`; the lists are in `NOTES.md` |
 | `humaneval`, `humaneval_plus` | `Complete the following Python function.` + the function stub in a python fence | the official tests; 10 s per program (60 s for the plus version) |
 | `mbpp`, `mbpp_plus` | `{task}\nYour code should pass these tests:\n\n{3 asserts}` | the official tests; 10 s (60 s for the plus version) |
 | `lcb_*` | LiveCodeBench's own prompt, minus its "enclose your code in delimiters" sentences | the official LiveCodeBench runner, public + private tests, 6 s per test |

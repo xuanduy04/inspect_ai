@@ -428,7 +428,7 @@ verified on the AIME outputs (see Math).
 ### minerva_math
 `zwhe99/simplerl-minerva-math` (`data/`, split `test`), 272 problems. id =
 `idx` (0..271, the row position); user message = `problem`, target =
-`answer`, both verbatim.
+`answer`, both verbatim (3 problems also get extra targets, below).
 
 Source. User decision (2026-12-19): implement Minerva and OlympiadBench as the
 SCPO paper (NeurIPS 2026, `peter-peng-w.github.io/scpo`) evaluates them, i.e.
@@ -464,10 +464,11 @@ copy does not have. Inspect's checker compares numbers within a relative
 1e-10. So an answer rounded otherwise than the gold (`2.778e-6` for
 `2.7778e-6`) scores wrong here and right there.
 
-Verified 2026-12-19, every gold through the real scorer:
+Verified 2026-12-19, every gold through the real scorer, before the extra
+targets (below):
 - 270 golds score 1 strict and lenient as `\boxed{gold}`, 0 strict and 1
   lenient in prose without a box, and a wrong answer scores 0/0. The
-  exceptions are #72 and #269 (below).
+  exceptions were #72 and #269.
 - The 58 golds in e-notation (`4.5e33`) accept `4.5 \times 10^{33}` (also
   followed by a unit, `\mathrm{~cm}`) and `4.5 \cdot 10^{33}`. The 129 plain
   numbers accept a unit after them (`1.6 \text{ cm}`, `1.6 \mathrm{~cm}`).
@@ -477,21 +478,42 @@ Verified 2026-12-19, every gold through the real scorer:
   `\arcsin{1.3 \sin{\theta_w}}` (#35). Not #5 (below).
 - Through the CLI on a mock server: see olympiadbench.
 
-Open, escalated to the user 2026-12-19 (the checker cannot grade these the way
-the other math benchmarks are graded):
-- #269, gold `E_{1},E_{2}`: the target does not parse. The sample errors, so
-  `minerva_math` ends as `error` in every run.
+Extra accepted answers, added 2026-12-19 at the user's request ("add extra
+accepted answers like MATH-500", after these golds were escalated):
+`MINERVA_MATH_EXTRA_TARGETS` (`math_tasks.py`), a deviation from the official
+evaluation, with MATH-500's rules (see math500). Each extra is the gold in a
+notation the checker reads; the extras are **unreviewed**.
+- #269, gold `E_{1},E_{2}` ("list the possible result(s) of your
+  measurement"). The checker cannot parse a braced subscript on `E` or `e`
+  (`E_{1}`; `F_{1}` and `x_{1}` parse), so the target did not parse, the
+  sample errored and `minerva_math` ended as `error` in every run. Extra
+  `E_1,E_2`: `E_1, E_2` scores 1; `E_1`, the expectation value and a third
+  result score 0. `E_{1}, E_{2}`, the gold's own notation, still cannot be
+  parsed as an answer and scores 0; no target can change that.
 - #72, gold `x_{0} \cos (\omega t)+$ $\dot{x}_{0} \sin (\omega t) / \omega`
-  (a stray `$ $`): the answer without it scores 0.
-- #5, gold `np.arcsin(10/13)`: `\arcsin\left(\frac{10}{13}\right)` and
-  `\sin^{-1}\left(\frac{10}{13}\right)` score 0.
+  (a stray `$ $`), so the answer without it scored 0. Extra: the gold without
+  it. `x(t) = x_0 \cos(\omega t) + \frac{\dot{x}_0}{\omega} \sin(\omega t)`
+  scores 1. The answer with `x_0` for `\dot{x}_0`, without `/\omega`, with
+  `\omega \dot{x}_0`, with sin and cos swapped, or with a minus sign scores 0.
+- #5, gold `np.arcsin(10/13)` (NumPy notation; the question asks for the
+  answer "in terms of inverse trigonometric functions"), so
+  `\arcsin\left(\frac{10}{13}\right)` scored 0. Extra: that. `\arcsin(10/13)`,
+  `\sin^{-1}\left(\frac{10}{13}\right)`, `\arcsin\left(\frac{1}{1.3}\right)`
+  and `\theta_c = \arcsin\left(\frac{10}{13}\right)` score 1; `\arccos`,
+  `\arctan`, `\arcsin\left(\frac{13}{10}\right)`, `\arcsin(1.3)` and
+  `\frac{10}{13}` score 0. `\arcsin\left(\frac{10}{13}\right)^{\circ}` scores
+  1: the checker ignores `^\circ` everywhere (`74` = `74^\circ`).
+
+Each gold is stored with its extras: the build fails if a gold changes or an
+id is missing. The 3 problems have a list target in the outputs.
 
 ### olympiadbench
 `zwhe99/simplerl-OlympiadBench` (`data/`, split `test`), 675 problems. id =
 OlympiadBench's own `id` (the file is sorted by it). User message =
 `question`, verbatim; `context` is empty in all 675 and DeepMath does not send
 it. Target = the single element of `final_answer`, verbatim with its `$`
-delimiters; the build fails on any other count, like DeepMath's `assert`.
+delimiters; the build fails on any other count, like DeepMath's `assert`. 7
+problems also get extra targets (below).
 
 Source: as minerva_math (user decision 2026-12-19). DeepMath's README evaluates
 OlympiadBench with `--data_id zwhe99/simplerl-OlympiadBench --split test`;
@@ -535,11 +557,12 @@ and ×100. Inspect's checker instead:
   "correct to one decimal place" (gold `4.2`, unit `%`, `error` 0.1). It
   rejects `4.2\%`, which reads as 0.042, as MATH-500's `10\%` does.
 
-Verified 2026-12-19:
+Verified 2026-12-19, before the extra targets (below):
 - Every gold through the real scorer: 667 of 675 score 1 strict and lenient
   as `\boxed{gold}` with its `$` removed, 0 strict and 1 lenient in prose
-  without a box, and a wrong answer scores 0/0. The 8 exceptions are below.
-  With the `$` kept inside the box, 19 lists of `$...$` parts fail.
+  without a box, and a wrong answer scores 0/0. The 8 exceptions are the 7
+  problems of the extra targets and #1965. With the `$` kept inside the box,
+  19 lists of `$...$` parts fail.
 - Through the CLI on a mock vLLM server, minerva_math and olympiadbench
   together. Setup: an empty data dir, `PATH_TO_CUSTOM_HFD` set to a stub that
   logs its arguments, 2 repeats, seed 5, a system prompt holding `{name}`, a
@@ -554,15 +577,45 @@ Verified 2026-12-19:
     retries), so both benchmarks end as `error` with that target's parse
     error, and the run exits 1.
 
-Open, escalated to the user 2026-12-19:
-- #2045, gold `$t(0,4]$`: the target does not parse. The sample errors, so
-  `olympiadbench` ends as `error` in every run.
+Extra accepted answers, added 2026-12-19 at the user's request (as
+minerva_math): `OLYMPIADBENCH_EXTRA_TARGETS` (`math_tasks.py`), with
+MATH-500's rules. Each extra is the gold in a notation the checker reads; the
+extras are **unreviewed**.
 - 6 golds list their answers as separate `$...$` parts (#1664 `$69$,$84$`,
   #2338, #2340, #2490, #2950 `$(-6,6)$, $(2,6)$`) or with a stray `$` (#2349
-  `$221,$8$`): the list without the `$` (`69, 84`) scores 0.
-- #1965 has a prose gold (`$f(x)=a x+b$, where $b$ is an arbitrary integer,
-  and $a$ is ...`): only that text matches.
-- The order of multi-answer lists (above).
+  `$221,$8$`), so the list without the `$` (`69, 84`) scored 0. Extra: that
+  list. A missing, changed or extra element still scores 0, and so does
+  another order, as for every list (see the deviations above).
+- #2045, gold `$t(0,4]$` ("determine all positive real numbers t";
+  `t \in (0,4]` without the `\in`): the target did not parse, the sample
+  errored and `olympiadbench` ended as `error` in every run. Extra `(0,4]`:
+  `(0, 4]` and `t \in (0,4]` score 1; `(0,4)`, `[0,4]`, `0<t<4`, `t < 4` and
+  `4` score 0.
+- Not extras: answer forms the checker rejects against any gold of their
+  kind, so not because of these golds' notation. They score 0: `0 < t \leq 4`
+  and `t \leq 4` for #2045 (extras for them were tested and accepted no wrong
+  answer tried), `m=221, n=8` for #2349, `e(18)=6764, e(19)=10945` for #2490.
+
+Left out (MATH-500's rule): #1965, a prose gold (`$f(x)=a x+b$, where $b$ is
+an arbitrary integer, and $a$ is an arbitrary positive integer with
+$\mho(a)=0$`). Its parseable form `f(x)=a x+b` would also accept
+`f(x)=ax+b` without the condition ℧(a)=0, a plausible wrong answer. Only the
+gold's own text matches it.
+
+Each gold is stored with its extras: the build fails if a gold changes or an
+id is missing. The 7 problems have a list target in the outputs.
+
+Re-checked 2026-12-19 with the extra targets:
+- Every problem of the real builds through the real scorer (the 10 problems
+  of the two tables answered with their extra, the others with their gold
+  without `$`): 272 of 272 Minerva and 674 of 675 OlympiadBench problems score
+  1/1 boxed, 0/1 in prose and 0/0 for a wrong answer. The exception is #1965.
+- Through the CLI on a mock vLLM server, with the setup above and the same
+  answers: both benchmarks succeed and the run exits 0. minerva_math scores
+  100.00 ± 0.00, olympiadbench 99.85 ± 0.15 (#1965 is the only 0). 1,894
+  requests (947 problems × 2 repeats, no retries). The 10 problems have their
+  list target in `output_raw/`, and each strict mean in `results.jsonl` equals
+  a recomputation from it.
 
 ## Code
 
