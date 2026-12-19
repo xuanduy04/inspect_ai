@@ -285,6 +285,7 @@ BENCHMARKS = [
         judge="sampling",
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="winrate",
     ),
 ]

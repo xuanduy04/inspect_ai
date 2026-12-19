@@ -360,6 +360,7 @@ def _code_benchmark(
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     )
 
@@ -382,6 +383,7 @@ BENCHMARKS = [
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     ),
     Benchmark(
@@ -397,6 +399,7 @@ BENCHMARKS = [
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     ),
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),

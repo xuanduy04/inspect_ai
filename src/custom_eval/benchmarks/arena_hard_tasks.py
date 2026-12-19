@@ -406,6 +406,7 @@ BENCHMARKS = [
         judge="official",
         judge_no_thinking=False,
         aggregate=arena_hard_metrics,
+        submission=None,
         table="winrate",
     ),
 ]

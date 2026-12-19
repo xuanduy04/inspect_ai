@@ -86,6 +86,18 @@ def raw_record(benchmark: str, model: str, sample: EvalSample) -> dict[str, Any]
     }
 
 
+def problems_of(samples: list[EvalSample]) -> list[list[EvalSample]]:
+    """A benchmark's samples grouped by problem, in the order the problems first appear.
+
+    For samples in `output_order`, problems are in dataset order and each
+    problem's samples in repeat order.
+    """
+    by_problem: dict[Any, list[EvalSample]] = {}
+    for sample in samples:
+        by_problem.setdefault(sample.id, []).append(sample)
+    return list(by_problem.values())
+
+
 def benchmark_result(
     benchmark: Benchmark,
     model: str,
@@ -102,12 +114,10 @@ def benchmark_result(
     A benchmark's `aggregate` adds its own metrics and fields (e.g.
     AlpacaEval's length-controlled win rate). `format_rate` is the share of
     outputs that follow the benchmark's answer format, None for a benchmark
-    without one.
+    without one. A benchmark that is not scored locally (no headline, e.g.
+    `vmlu`) has no metric and no format or truncation rate.
     """
-    by_problem: dict[Any, list[EvalSample]] = {}
-    for sample in samples:
-        by_problem.setdefault(sample.id, []).append(sample)
-    problems = list(by_problem.values())
+    problems = problems_of(samples)
 
     metrics: dict[str, dict[str, Any]] = {}
     for key in benchmark.metrics:
@@ -174,7 +184,9 @@ def benchmark_result(
         else None,
         "truncation_rate": average(
             [float(s.output.stop_reason in TRUNCATED_STOP_REASONS) for s in samples]
-        ),
+        )
+        if benchmark.headline is not None
+        else None,
         "mean_output_tokens": average([float(t) for t in output_tokens])
         if output_tokens
         else None,
@@ -212,14 +224,18 @@ def write_benchmark(
     results: TextIO,
     results_metadata: TextIO,
     raw: TextIO,
+    submission_dir: Path,
 ) -> dict[str, Any]:
     """Write a benchmark's lines to `results.jsonl`, `results_metadata.jsonl` and `output_raw/`.
 
     The `results.jsonl` line holds only the benchmark, its `score_mean` (the
     mean of its headline metric, the number the table's Score column shows) and
     its `score_stderr` (that metric's clustered stderr); both are None if the
-    benchmark failed. Everything else goes to `results_metadata.jsonl`. The raw
-    lines are in `output_order`.
+    benchmark failed or is not scored locally (no headline). Everything else
+    goes to `results_metadata.jsonl`. The raw lines are in `output_order`.
+    A benchmark with a `submission` that succeeded also gets its submission
+    file, `<submission_dir>/<benchmark>.csv`; its path and the submission's
+    fields are added to the `results_metadata.jsonl` line.
 
     Args:
         benchmark: The benchmark.
@@ -233,6 +249,8 @@ def write_benchmark(
         results: Open `results.jsonl`.
         results_metadata: Open `results_metadata.jsonl`.
         raw: Open `output_raw/<benchmark>.jsonl`.
+        submission_dir: The run folder's `submission/` folder (created when a
+            submission file is written).
 
     Returns:
         The `results_metadata.jsonl` line.
@@ -253,10 +271,21 @@ def write_benchmark(
         score_stderr = None
     else:
         result = benchmark_result(benchmark, model, url, repeats, samples, ctx)
+        if benchmark.submission is not None:
+            text, fields = benchmark.submission(problems_of(samples))
+            submission_dir.mkdir(exist_ok=True)
+            path = submission_dir / f"{benchmark.name}.csv"
+            path.write_text(text, encoding="utf-8")
+            result["submission"] = str(path)
+            result.update(fields)
         result["log"] = log.location
-        headline = result["metrics"][benchmark.headline]
-        score_mean = headline["mean"]
-        score_stderr = headline["stderr"]
+        if benchmark.headline is None:
+            score_mean = None
+            score_stderr = None
+        else:
+            headline = result["metrics"][benchmark.headline]
+            score_mean = headline["mean"]
+            score_stderr = headline["stderr"]
     results.write(
         json.dumps(
             {
@@ -307,7 +336,13 @@ def print_table(
 def _accuracy_table(
     results: list[dict[str, Any]], benchmarks: dict[str, Benchmark]
 ) -> Table:
-    """Accuracy benchmarks: score, strict, lenient, pass@k, format, truncation."""
+    """Accuracy benchmarks: score, strict, lenient, pass@k, format, truncation.
+
+    A benchmark whose headline is its lenient score (`vmlu_dev`) has no strict
+    score, so its strict and pass@k (strict) columns show `-`. A benchmark that
+    is not scored locally (no headline, `vmlu`) shows `-` in every result
+    column; only its problems and repeats are shown.
+    """
     repeats = max(
         (r["repeats"] for r in results if r["status"] == "success"), default=1
     )
@@ -333,7 +368,8 @@ def _accuracy_table(
             table.add_row(*row, "-", "-", "-", "-")
             continue
         metrics = result["metrics"]
-        strict = metrics[benchmark.headline]
+        score = metrics[benchmark.headline] if benchmark.headline is not None else None
+        strict = score if benchmark.headline != benchmark.headline_lenient else None
         lenient = (
             metrics[benchmark.headline_lenient]
             if benchmark.headline_lenient is not None
@@ -342,13 +378,17 @@ def _accuracy_table(
         row = [
             benchmark.name,
             benchmark.label,
-            _pct(strict),
+            _pct(score),
             _pct(strict),
             _pct(lenient),
         ]
         if repeats > 1:
             key = f"pass@{result['repeats']}"
-            row.append(f"{100 * strict[key]:.2f}" if key in strict else "-")
+            row.append(
+                f"{100 * strict[key]:.2f}"
+                if strict is not None and key in strict
+                else "-"
+            )
         row += [
             _rate(result["format_rate"]),
             _rate(result["truncation_rate"]),
@@ -454,12 +494,13 @@ def create_run_dir(output_dir: str | Path, exp_name: str, model_id: str) -> Path
             time.sleep(1 - time.time() % 1)
 
 
-def output_paths(run_dir: str | Path) -> tuple[Path, Path, Path, Path]:
-    """Paths of a run folder's `results.jsonl`, `results_metadata.jsonl`, `output_raw/` and log directory."""
+def output_paths(run_dir: str | Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Paths of a run folder's `results.jsonl`, `results_metadata.jsonl`, `output_raw/`, log directory and `submission/`."""
     root = Path(run_dir)
     return (
         root / "results.jsonl",
         root / "results_metadata.jsonl",
         root / "output_raw",
         root / "logs",
+        root / "submission",
     )
