@@ -14,6 +14,8 @@ HMMT_FEB25 = DataSpec("MathArena/hmmt_feb_2025", "data/*.parquet")
 HMMT_FEB26 = DataSpec("MathArena/hmmt_feb_2026", "data/*.parquet")
 HMMT_NOV25 = DataSpec("MathArena/hmmt_nov_2025", "data/*.parquet")
 BEYONDAIME = DataSpec("ByteDance-Seed/BeyondAIME", "data/*.parquet")
+MINERVA_MATH = DataSpec("zwhe99/simplerl-minerva-math", "data/*.parquet")
+OLYMPIADBENCH = DataSpec("zwhe99/simplerl-OlympiadBench", "data/*.parquet")
 
 MATH500_EXTRA_TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
     # "Express in base b". The checker reads an unbraced subscript as Python's
@@ -122,6 +124,33 @@ def _beyondaime(ctx: BuildContext) -> Task:
     return _task("beyondaime", samples, ctx)
 
 
+def _minerva_math(ctx: BuildContext) -> Task:
+    samples = [
+        Sample(id=str(row["idx"]), input=row["problem"], target=str(row["answer"]))
+        for row in read_rows(MINERVA_MATH, ctx)
+    ]
+    return _task("minerva_math", samples, ctx)
+
+
+def _olympiadbench(ctx: BuildContext) -> Task:
+    samples: list[Sample] = []
+    for row in read_rows(OLYMPIADBENCH, ctx):
+        # one gold answer per problem, as DeepMath's evaluation asserts
+        if len(row["final_answer"]) != 1:
+            raise ValueError(
+                f"OlympiadBench {row['id']}: expected one final answer, "
+                f"got {row['final_answer']!r}"
+            )
+        samples.append(
+            Sample(
+                id=str(row["id"]),
+                input=row["question"],
+                target=str(row["final_answer"][0]),
+            )
+        )
+    return _task("olympiadbench", samples, ctx)
+
+
 def _math_benchmark(
     name: str, spec: DataSpec, build: Callable[[BuildContext], Task]
 ) -> Benchmark:
@@ -199,4 +228,6 @@ BENCHMARKS = [
         "hmmt_nov25", HMMT_NOV25, lambda ctx: _matharena("hmmt_nov25", HMMT_NOV25, ctx)
     ),
     _math_benchmark("beyondaime", BEYONDAIME, _beyondaime),
+    _math_benchmark("minerva_math", MINERVA_MATH, _minerva_math),
+    _math_benchmark("olympiadbench", OLYMPIADBENCH, _olympiadbench),
 ]

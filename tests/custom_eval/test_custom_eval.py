@@ -943,6 +943,62 @@ def test_math500_build_applies_extra_targets(tmp_path: Path) -> None:
         _math500(write(rows[1:]))
 
 
+def test_minerva_math_and_olympiadbench_read_deepmaths_files(tmp_path: Path) -> None:
+    # the columns DeepMath's uni_eval.py reads: problem/answer for Minerva,
+    # question/final_answer (a one-element list) for OlympiadBench
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from custom_eval.benchmarks import BENCHMARKS, BuildContext
+
+    def write(repo_id: str, rows: list[dict[str, object]]) -> None:
+        path = tmp_path / repo_id / "data" / "test-00000-of-00001.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows), path)
+
+    write(
+        "zwhe99/simplerl-minerva-math",
+        [
+            {
+                "problem": "p0",
+                "solution": "\\boxed{1.6}",
+                "type": "c",
+                "idx": 0,
+                "answer": "1.6",
+            },
+            {
+                "problem": "p1",
+                "solution": "\\boxed{4.5e33}",
+                "type": "c",
+                "idx": 1,
+                "answer": "4.5e33",
+            },
+        ],
+    )
+    olympiad = [
+        {"id": 1606, "question": "q0", "context": None, "final_answer": ["2"]},
+        {"id": 1618, "question": "q1", "context": None, "final_answer": ["$(1,8,19)$"]},
+    ]
+    write("zwhe99/simplerl-OlympiadBench", olympiad)
+    ctx = BuildContext(tmp_path, None)
+
+    minerva = list(BENCHMARKS["minerva_math"].build(ctx).dataset)
+    assert [(s.id, s.input, s.target) for s in minerva] == [
+        ("0", "p0", "1.6"),
+        ("1", "p1", "4.5e33"),
+    ]
+    task = BENCHMARKS["olympiadbench"].build(ctx)
+    assert task.name == "olympiadbench"
+    assert [(s.id, s.input, s.target) for s in task.dataset] == [
+        ("1606", "q0", "2"),
+        ("1618", "q1", "$(1,8,19)$"),
+    ]
+    olympiad[1]["final_answer"] = ["1", "2"]
+    write("zwhe99/simplerl-OlympiadBench", olympiad)
+    with pytest.raises(ValueError):  # DeepMath asserts one gold answer
+        BENCHMARKS["olympiadbench"].build(ctx)
+
+
 def test_score_workers_start_when_stderr_has_no_fileno() -> None:
     # Inspect's full display (Textual) replaces sys.stderr with an object whose
     # fileno() is -1. multiprocessing's resource tracker, launched by the first

@@ -140,6 +140,8 @@ Scores: `strict` and `lenient` accuracy.
 | `hmmt_feb26` | 33 | HMMT February 2026 (MathArena's final-answer selection) |
 | `hmmt_nov25` | 30 | HMMT November 2025 (MathArena) |
 | `beyondaime` | 100 | BeyondAIME (ByteDance Seed): problems at least as hard as AIME 11-15 |
+| `minerva_math` | 272 | Minerva Math: OCWCourses, the Minerva paper's undergraduate science and engineering problems from MIT OpenCourseWare |
+| `olympiadbench` | 675 | OlympiadBench: its English, text-only, open-ended math competition problems |
 
 **Code.** Score: `pass` (pass@1). Code is accepted with or without a fenced
 code block.
@@ -493,6 +495,8 @@ Every dataset lives under `data_dir` in the Hugging Face layout:
 | `hmmt_feb26` | `MathArena/hmmt_feb_2026` | `data/*.parquet` | 0.01 MB |
 | `hmmt_nov25` | `MathArena/hmmt_nov_2025` | `data/*.parquet` | 0.01 MB |
 | `beyondaime` | `ByteDance-Seed/BeyondAIME` | `data/*.parquet` | 0.02 MB |
+| `minerva_math` | `zwhe99/simplerl-minerva-math` | `data/*.parquet` | 0.1 MB |
+| `olympiadbench` | `zwhe99/simplerl-OlympiadBench` | `data/*.parquet` | 0.6 MB |
 | `humaneval` | `openai/openai_humaneval` | `openai_humaneval/*.parquet` | 0.1 MB |
 | `humaneval_plus` | `evalplus/humanevalplus` | `data/*.parquet` | 2.9 MB |
 | `mbpp` | `google-research-datasets/mbpp` | `full/test-*.parquet` | 0.1 MB |

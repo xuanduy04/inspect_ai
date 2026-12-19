@@ -425,6 +425,145 @@ Re-checked 2026-11-25: all 100 answers are integers (3 to 33,124,147). No
 graded model outputs are published for it; its integer path is the one
 verified on the AIME outputs (see Math).
 
+### minerva_math
+`zwhe99/simplerl-minerva-math` (`data/`, split `test`), 272 problems. id =
+`idx` (0..271, the row position); user message = `problem`, target =
+`answer`, both verbatim.
+
+Source. User decision (2026-12-19): implement Minerva and OlympiadBench as the
+SCPO paper (NeurIPS 2026, `peter-peng-w.github.io/scpo`) evaluates them, i.e.
+its subsets and its actual evaluation copies, not a lookalike copy. Grading and
+features (auto download) follow the other math benchmarks; whatever cannot
+follow them goes to the user.
+- SCPO (§4.1) takes its six benchmarks "Following DeepMath [19]" and cites
+  Minerva [26] (Lewkowycz et al. 2022, the Minerva paper) and OlympiadBench
+  [15] (He et al., ACL 2024).
+- DeepMath's README (Evaluation table, `zwhe99/DeepMath` `main`, read
+  2026-12-19) evaluates MinervaMath with `--data_id
+  zwhe99/simplerl-minerva-math --split test`. Its `uni_eval.py` reads
+  `problem` as the problem and `answer` as the gold.
+
+The set is the Minerva paper's OCWCourses (§2.4, App. F): 272 problems from 9
+MIT OpenCourseWare courses, 191 numeric and 81 symbolic. Checked 2026-12-19:
+- The `type` column holds the course. Its counts equal the paper's Table 10
+  (97 solid-state chemistry, 53 astronomy, 48 differential equations, 26
+  dynamics and control, 18 microeconomics, 11 relativity, 11 physical
+  chemistry, 5 ecology, 3 information and entropy).
+- `answer` equals the last `\boxed{}` of `solution` on all 272.
+- `math-ai/minervamath` holds the same problems and answers in the same order
+  (its #86 answer lacks the trailing newline).
+
+Not specified, chosen (**unreviewed**): the name `minerva_math`, after the
+evaluation copy's id; no metadata (the course) is kept.
+
+Deviation from the official evaluation. Minerva's own grading (App. F.5,
+Listing 4) removes units from a fixed list, compares numbers with
+`numpy.isclose` (relative 1e-5; within 1% of their mean near zero), and
+compares symbolic answers by SymPy equality, by per-problem answer types this
+copy does not have. Inspect's checker compares numbers within a relative
+1e-10. So an answer rounded otherwise than the gold (`2.778e-6` for
+`2.7778e-6`) scores wrong here and right there.
+
+Verified 2026-12-19, every gold through the real scorer:
+- 270 golds score 1 strict and lenient as `\boxed{gold}`, 0 strict and 1
+  lenient in prose without a box, and a wrong answer scores 0/0. The
+  exceptions are #72 and #269 (below).
+- The 58 golds in e-notation (`4.5e33`) accept `4.5 \times 10^{33}` (also
+  followed by a unit, `\mathrm{~cm}`) and `4.5 \cdot 10^{33}`. The 129 plain
+  numbers accept a unit after them (`1.6 \text{ cm}`, `1.6 \mathrm{~cm}`).
+- Golds in unusual notation accept the usual LaTeX: `-\frac{1}{3}` for `-1./3`
+  (#38), `-\frac{3}{2}` for `-3./2` (#49), `e^{a t}` forms for `\exp{a*t}`
+  (#71, #95), `\arcsin\left(1.3 \sin \theta_w\right)` for
+  `\arcsin{1.3 \sin{\theta_w}}` (#35). Not #5 (below).
+- Through the CLI on a mock server: see olympiadbench.
+
+Open, escalated to the user 2026-12-19 (the checker cannot grade these the way
+the other math benchmarks are graded):
+- #269, gold `E_{1},E_{2}`: the target does not parse. The sample errors, so
+  `minerva_math` ends as `error` in every run.
+- #72, gold `x_{0} \cos (\omega t)+$ $\dot{x}_{0} \sin (\omega t) / \omega`
+  (a stray `$ $`): the answer without it scores 0.
+- #5, gold `np.arcsin(10/13)`: `\arcsin\left(\frac{10}{13}\right)` and
+  `\sin^{-1}\left(\frac{10}{13}\right)` score 0.
+
+### olympiadbench
+`zwhe99/simplerl-OlympiadBench` (`data/`, split `test`), 675 problems. id =
+OlympiadBench's own `id` (the file is sorted by it). User message =
+`question`, verbatim; `context` is empty in all 675 and DeepMath does not send
+it. Target = the single element of `final_answer`, verbatim with its `$`
+delimiters; the build fails on any other count, like DeepMath's `assert`.
+
+Source: as minerva_math (user decision 2026-12-19). DeepMath's README evaluates
+OlympiadBench with `--data_id zwhe99/simplerl-OlympiadBench --split test`;
+`uni_eval.py` reads `question` and `final_answer`. The subset is OlympiadBench's
+open-ended, text-only, English math competition problems (`OE_TO_maths_en_COMP`
+in the official release).
+
+Differences from the official release (`Hothan/OlympiadBench`,
+`OlympiadBench/OE_TO_maths_en_COMP/`, 674 problems; checked 2026-12-19):
+- The same problems in the same order, plus #1965 (a functional equation with
+  a prose answer), which the official release no longer has.
+- 15 relay statements (#2720-2724, 2726-2731, 2856, 2857, 2859, 2860) say
+  `Let $T=T N Y W R$` ("the number you will receive" from the previous relay
+  problem), so T is never given. The official release states a value instead
+  (`Let $T=7$` for #2723), or, for #2720, whose answer (0) does not depend on
+  T, "Let T be any number you want".
+- #2817's gold is `$44^{\circ}$` here, `$44$` with unit `$^{\circ}$` there.
+- The other shared fields (solution, answer type, unit, `error`, subfield,
+  ...) are equal. `math-ai/olympiadbench` has the official 674 (same ids, same
+  order), `knoveleng/OlympiadBench` DeepMath's 675.
+
+Not specified, chosen (**unreviewed**): the name `olympiadbench`; no metadata
+is kept.
+
+Units: 8 problems have a `unit` that the gold leaves out (#2253: `45`, unit
+`minute`). The question is sent as is, as DeepMath does. Answers with their
+unit in LaTeX matched in every case tried (`45 \text{ minutes}`,
+`166 \mathrm{~cm}^{2}`, `\frac{41}{12} \text{ km}`), except #2592's `%`
+(below).
+
+Deviations from the official judge (OpenBMB/OlympiadBench
+`inference/code/math_judger.py`, `main`, read 2026-12-19). It splits both
+answers at commas and pairs the elements in any order. Numbers match within an
+absolute tolerance (`precision`, default 1e-8; the dataset's `error` field
+holds per-problem tolerances, 0.1 for #2592), and also against the gold ÷100
+and ×100. Inspect's checker instead:
+- compares lists of plain numbers in order. 55 of the 93 golds with a
+  top-level comma accept their elements in the gold's order but not reversed
+  (`5, 3, 1` for `1,3,5`), as MATH-500's `1,-2` did.
+- compares numbers within a relative 1e-10. #2592 asks for r in an r% rate,
+  "correct to one decimal place" (gold `4.2`, unit `%`, `error` 0.1). It
+  rejects `4.2\%`, which reads as 0.042, as MATH-500's `10\%` does.
+
+Verified 2026-12-19:
+- Every gold through the real scorer: 667 of 675 score 1 strict and lenient
+  as `\boxed{gold}` with its `$` removed, 0 strict and 1 lenient in prose
+  without a box, and a wrong answer scores 0/0. The 8 exceptions are below.
+  With the `$` kept inside the box, 19 lists of `$...$` parts fail.
+- Through the CLI on a mock vLLM server, minerva_math and olympiadbench
+  together. Setup: an empty data dir, `PATH_TO_CUSTOM_HFD` set to a stub that
+  logs its arguments, 2 repeats, seed 5, a system prompt holding `{name}`, a
+  path and a newline, every problem answered with `\boxed{gold}` (`$`
+  removed).
+  - Both repos were fetched with `<repo> --dataset --local-dir
+    <data_dir>/<repo>`, and `data/test-00000-of-00001.parquet` was read.
+  - All 1,930 requests carried [system, user], with the system prompt verbatim
+    and seeds 5 and 6, and no Authorization header.
+  - Every sample scored as above: minerva_math #72 and olympiadbench's 7 score
+    0. #269 and #2045 error in both repeats (20 requests each, from the
+    retries), so both benchmarks end as `error` with that target's parse
+    error, and the run exits 1.
+
+Open, escalated to the user 2026-12-19:
+- #2045, gold `$t(0,4]$`: the target does not parse. The sample errors, so
+  `olympiadbench` ends as `error` in every run.
+- 6 golds list their answers as separate `$...$` parts (#1664 `$69$,$84$`,
+  #2338, #2340, #2490, #2950 `$(-6,6)$, $(2,6)$`) or with a stray `$` (#2349
+  `$221,$8$`): the list without the `$` (`69, 84`) scores 0.
+- #1965 has a prose gold (`$f(x)=a x+b$, where $b$ is an arbitrary integer,
+  and $a$ is ...`): only that text matches.
+- The order of multi-answer lists (above).
+
 ## Code
 
 Real outputs used on 2026-11-25, all served through the CLI on a mock server
