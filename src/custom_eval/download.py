@@ -12,15 +12,20 @@ class DataSpec:
     """Dataset files a benchmark reads, in the Hub layout under the data dir.
 
     Attributes:
-        repo_id: Hugging Face dataset repo, e.g. `HuggingFaceH4/MATH-500`.
+        repo_id: Hugging Face dataset repo, e.g. `HuggingFaceH4/MATH-500`; for
+            a dataset that is not on the Hub, the folder its files are put in.
         pattern: Glob (relative to the repo folder) the benchmark reads.
         include: `--include` patterns passed to `hfd.sh`, to fetch only part of
             a large repo; empty fetches the whole repo.
+        prepare: For a dataset that is not on the Hub (so never fetched with
+            `hfd.sh`), how to put its files in place, for the error message
+            when they are missing; None for a Hub dataset.
     """
 
     repo_id: str
     pattern: str
     include: tuple[str, ...] = ()
+    prepare: str | None = None
 
     def files(self, data_dir: str | Path) -> list[Path]:
         """Return the matching files under `data_dir`, sorted."""
@@ -38,19 +43,35 @@ def ensure_data(specs: list[DataSpec], data_dir: str | Path) -> None:
 
     Missing repos are fetched with `bash $PATH_TO_CUSTOM_HFD <repo_id>
     --dataset --local-dir <data_dir>/<repo_id>` (plus `--include ...` for
-    partial repos).
+    partial repos). A dataset that is not on the Hub (`DataSpec.prepare`) is
+    never fetched: if one is missing, nothing is downloaded and the error says
+    how to put its files in place.
 
     Args:
         specs: Dataset files needed by the selected benchmarks.
         data_dir: Root data directory.
 
     Raises:
-        DataMissingError: If files are missing and `PATH_TO_CUSTOM_HFD` is not
-            set, or still missing after the download.
+        DataMissingError: If files of a dataset that is not on the Hub are
+            missing, or files are missing and `PATH_TO_CUSTOM_HFD` is not set,
+            or still missing after the download.
     """
     missing = [spec for spec in specs if not spec.files(data_dir)]
     if not missing:
         return
+
+    local = [spec for spec in missing if spec.prepare is not None]
+    if local:
+        lines = [
+            f"  {s.repo_id}: no files matching {s.pattern!r} under "
+            f"{Path(data_dir) / s.repo_id}"
+            + (f"; {s.prepare}" if s.prepare is not None else "")
+            for s in missing
+        ]
+        raise DataMissingError(
+            "Dataset files are missing, and some of them are not on the Hugging "
+            "Face Hub, so nothing was downloaded:\n" + "\n".join(lines)
+        )
 
     if HFD_ENV not in os.environ or os.environ[HFD_ENV] == "":
         lines = [

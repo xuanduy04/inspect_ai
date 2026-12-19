@@ -2119,3 +2119,421 @@ def test_print_table_alpaca_and_arena_rows() -> None:
     print_table([alpaca], BENCHMARKS, console)
     lines = console.export_text().splitlines()
     assert cells("alpaca_eval2")[2] == "-"
+
+
+@pytest.mark.parametrize(
+    "text,n_choices,expected",
+    [
+        # 1. the last \boxed{}
+        ("Vậy \\boxed{B}", 4, ("B", "boxed")),
+        ("\\boxed{\\text{C}}", 4, ("C", "boxed")),
+        ("\\boxed{D. Cả A, B và C}", 4, ("D", "boxed")),
+        ("\\boxed{A} rồi sửa lại: \\boxed{C}", 4, ("C", "boxed")),
+        ("\\boxed{B} nhưng Đáp án: C", 4, ("B", "boxed")),
+        ("\\boxed{A, B}", 4, (None, None)),
+        # 2. the last indicator: Inspect's answer marker, Vietnamese indicators
+        ("The answer is (B).", 4, ("B", "indicator")),
+        ("ANSWER: C", 4, ("C", "indicator")),
+        ("Xét các ý.\n\nVậy đáp án đúng là: **B**", 4, ("B", "indicator")),
+        ("Đáp án chính xác nhất là phương án C.", 4, ("C", "indicator")),
+        ("Đáp án đúng phải là A.", 4, ("A", "indicator")),
+        ("**Kết luận:** Phương án D là đáp án đúng.", 4, ("D", "indicator")),
+        ("Tôi chọn phương án C vì nó đầy đủ nhất.", 4, ("C", "indicator")),
+        ("→ Chọn đáp án B.", 4, ("B", "indicator")),
+        (
+            "Đáp án A sai vì thiếu dữ kiện. Phương án B là đáp án chính xác nhất.",
+            4,
+            ("B", "indicator"),
+        ),
+        ("Vậy, phương án C. Việt Trì là đáp án đúng.", 4, ("C", "indicator")),
+        (
+            'Do đó, phương án D "Cả A, B và C" là đáp án bao quát và chính xác nhất.',
+            4,
+            ("D", "indicator"),
+        ),
+        ("Đáp án: B\n\nNhưng xét lại, đáp án đúng là C.", 4, ("C", "indicator")),
+        ("Đ\u0061\u0301p a\u0301n đúng là B", 4, ("B", "indicator")),  # NFD
+        ("Đáp án: E", 5, ("E", "indicator")),
+        # not an answer
+        ("Đáp án A sai vì thiếu dữ kiện.", 4, (None, None)),
+        ("Phương án A là đáp án không đúng.", 4, (None, None)),
+        ("Lựa chọn D: không phù hợp.", 4, (None, None)),
+        ("Xem xét từng phương án: A. Rất trong", 4, (None, None)),
+        ("Đáp án: A và C", 4, (None, None)),
+        ("Không nên chọn đáp án A/B/C/D mà chưa giải thích.", 4, (None, None)),
+        ("đáp án: b", 4, (None, None)),
+        ("Đáp án: E", 4, (None, None)),
+        ("Đáp án đúng là Thận.", 4, (None, None)),
+        # 3. the whole output, one line naming a letter
+        ("B", 4, ("B", "whole_output")),
+        ("**(B)**", 4, ("B", "whole_output")),
+        ("B. Nghiên cứu phát triển kinh tế dược bệnh viện", 4, ("B", "whole_output")),
+        ("A function is a mapping.", 4, (None, None)),
+        ("Bởi vì nhiệt độ tăng.", 4, (None, None)),
+        # 4. the last line, then the first line, being a letter alone
+        ("Giải thích dài.\n\n**B**", 4, ("B", "last_line")),
+        ("Đáp án đúng là:\nB", 4, ("B", "last_line")),
+        ("C\n\nGiải thích: vì C là kết luận của định luật.", 4, ("C", "first_line")),
+        ("Xét từng phương án:\nA. Rất", 4, (None, None)),
+        ("Xét từng phương án:\nA. **", 4, (None, None)),  # cut off by max_tokens
+        ("Giải thích dài.\n\n**B.**", 4, ("B", "last_line")),
+        ("", 4, (None, None)),
+    ],
+)
+def test_parse_vmlu_answer(
+    text: str, n_choices: int, expected: tuple[str | None, str | None]
+) -> None:
+    from custom_eval.benchmarks.vmlu_tasks import parse_vmlu_answer
+
+    assert parse_vmlu_answer(text, n_choices) == expected
+
+
+@pytest.mark.parametrize(
+    "answers,expected",
+    [
+        (["B", "A", "A"], "A"),
+        (["B", "A", None], "B"),  # a tie goes to the letter given first
+        (["A", "B", "B", "A"], "A"),
+        ([None, "C", None, None], "C"),  # unparsable answers are left out
+        ([None, None], None),
+    ],
+)
+def test_majority_vote_leaves_out_unparsable_answers(
+    answers: list[str | None], expected: str | None
+) -> None:
+    from custom_eval.benchmarks.vmlu_tasks import majority_vote
+
+    assert majority_vote(answers) == expected
+
+
+def _vmlu_sample(
+    sample_id: str,
+    epoch: int,
+    answer: str | None,
+    value: dict[str, float],
+    stop_reason: str = "stop",
+) -> object:
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    output = ModelOutput.from_content("m", answer or "?", stop_reason=stop_reason)  # type: ignore[arg-type]
+    return EvalSample(
+        id=sample_id,
+        epoch=epoch,
+        input="q",
+        target="",
+        output=output,
+        scores={
+            "s": Score(
+                value=value,
+                answer=answer,
+                metadata={"format_followed": answer is not None},
+            )
+        },
+    )
+
+
+def test_vmlu_submission_is_the_majority_vote_in_dataset_order() -> None:
+    from custom_eval.benchmarks.vmlu_tasks import vmlu_submission
+
+    votes = {
+        "28-0021": ["D", None, "D"],
+        "28-0022": [None, "A", "B"],  # tie between the parsable answers: A
+        "28-0023": [None, None, None],  # no parsable answer: empty
+    }
+    problems = [
+        [
+            _vmlu_sample(i, epoch, a, {"parsed": float(a is not None)})
+            for epoch, a in reversed(list(enumerate(answers, start=1)))
+        ]
+        for i, answers in votes.items()
+    ]
+    text, fields = vmlu_submission(problems)  # type: ignore[arg-type]
+    assert text == "id,answer\n28-0021,D\n28-0022,A\n28-0023,\n"
+    assert fields == {"n_no_answer": 1}
+
+
+def _write_vmlu(data_dir: Path, name: str, rows: list[dict[str, object]]) -> None:
+    from custom_eval.benchmarks.vmlu_tasks import VMLU_DIR
+
+    path = data_dir / VMLU_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+
+
+def test_vmlu_builds_the_question_and_choices_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.benchmarks.vmlu_tasks import (
+        N_QUESTIONS,
+        VMLU_DEV,
+        VMLU_TEST,
+        vmlu_lenient,
+        vmlu_parse,
+    )
+
+    question = {
+        "id": "28-0001",
+        "question": "GDP tăng bao nhiêu?\n(đơn vị %)",
+        "choices": ["A. 3.0%", "B. 3.1%", "C. 5.62%"],
+    }
+    _write_vmlu(tmp_path, "dev.jsonl", [{**question, "answer": "B"}])
+    _write_vmlu(tmp_path, "test.jsonl", [question])
+    monkeypatch.setitem(N_QUESTIONS, VMLU_DEV, 1)
+    monkeypatch.setitem(N_QUESTIONS, VMLU_TEST, 1)
+    ctx = BuildContext(tmp_path, None)
+
+    dev = BENCHMARKS["vmlu_dev"].build(ctx)
+    (sample,) = list(dev.dataset)
+    assert sample.id == "28-0001"
+    assert (
+        sample.input == "GDP tăng bao nhiêu?\n(đơn vị %)\n\nA. 3.0%\nB. 3.1%\nC. 5.62%"
+    )
+    assert sample.target == "B"
+    assert sample.metadata == {"n_choices": 3}
+    assert dev.scorer[0].__qualname__ == vmlu_lenient().__qualname__  # type: ignore[index]
+
+    test = BENCHMARKS["vmlu"].build(ctx)
+    (sample,) = list(test.dataset)
+    assert (
+        sample.input == "GDP tăng bao nhiêu?\n(đơn vị %)\n\nA. 3.0%\nB. 3.1%\nC. 5.62%"
+    )
+    assert sample.target == ""
+    assert test.scorer[0].__qualname__ == vmlu_parse().__qualname__  # type: ignore[index]
+
+    # the official file sizes are checked, and so are the choices and answers
+    monkeypatch.setitem(N_QUESTIONS, VMLU_DEV, 303)
+    with pytest.raises(ValueError, match="prepare_vmlu.py"):
+        BENCHMARKS["vmlu_dev"].build(ctx)
+    monkeypatch.setitem(N_QUESTIONS, VMLU_DEV, 1)
+    _write_vmlu(tmp_path, "dev.jsonl", [{**question, "answer": "D"}])
+    with pytest.raises(ValueError, match="answer 'D'"):
+        BENCHMARKS["vmlu_dev"].build(ctx)
+    bad = {**question, "choices": ["A. 3.0%", "C. 3.1%"], "answer": "A"}
+    _write_vmlu(tmp_path, "dev.jsonl", [bad])
+    with pytest.raises(ValueError, match="in order"):
+        BENCHMARKS["vmlu_dev"].build(ctx)
+
+
+async def test_vmlu_scorers_read_the_lenient_answer() -> None:
+    from custom_eval.benchmarks.vmlu_tasks import vmlu_lenient, vmlu_parse
+    from inspect_ai.model import ChatMessageUser, ModelName, ModelOutput
+    from inspect_ai.scorer import Target
+    from inspect_ai.solver import TaskState
+
+    def state(completion: str) -> TaskState:
+        return TaskState(
+            model=ModelName("mockllm/model"),
+            sample_id="28-0001",
+            epoch=1,
+            input="q",
+            messages=[ChatMessageUser(content="q")],
+            output=ModelOutput.from_content("mockllm/model", completion),
+            metadata={"n_choices": 4},
+        )
+
+    lenient = vmlu_lenient()
+    score = await lenient(state("Vậy đáp án đúng là C."), Target("C"))
+    assert score is not None
+    assert score.value == {"lenient": 1.0}
+    assert score.answer == "C"
+    assert score.metadata == {"format_followed": True, "parsed_by": "indicator"}
+    score = await lenient(state("Tôi không chắc."), Target("C"))
+    assert score is not None
+    assert score.value == {"lenient": 0.0}
+    assert score.answer is None
+    assert score.metadata == {"format_followed": False, "parsed_by": None}
+
+    parse = vmlu_parse()
+    score = await parse(state("\\boxed{B}"), Target(""))
+    assert score is not None
+    assert score.value == {"parsed": 1.0}
+    assert score.answer == "B"
+    assert score.metadata == {"parsed_by": "boxed"}
+
+
+def test_vmlu_results_files_and_table(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import print_table, write_benchmark
+    from inspect_ai.log import EvalLog
+
+    def write(name: str, samples: list[object]) -> tuple[dict[str, object], Path]:
+        log = cast(
+            EvalLog,
+            SimpleNamespace(
+                status="success", samples=samples, error=None, location="log.eval"
+            ),
+        )
+        ids = list(dict.fromkeys(s.id for s in samples))  # type: ignore[attr-defined]
+        results = tmp_path / f"{name}_results.jsonl"
+        metadata = tmp_path / f"{name}_metadata.jsonl"
+        with (
+            open(results, "w") as fr,
+            open(metadata, "w") as fm,
+            open(tmp_path / f"{name}_raw.jsonl", "w") as fw,
+        ):
+            result = write_benchmark(
+                BENCHMARKS[name],
+                log,
+                ids,
+                "m",
+                "u",
+                2,
+                _CTX,
+                fr,
+                fm,
+                fw,
+                tmp_path / "submission",
+            )
+        return result, results
+
+    vmlu = [
+        _vmlu_sample("01-0001", 1, "A", {"parsed": 1.0}),
+        _vmlu_sample("01-0001", 2, None, {"parsed": 0.0}, stop_reason="max_tokens"),
+        _vmlu_sample("01-0002", 1, "C", {"parsed": 1.0}),
+        _vmlu_sample("01-0002", 2, "D", {"parsed": 1.0}),
+    ]
+    result, results = write("vmlu", vmlu)
+    assert json.loads(results.read_text()) == {
+        "benchmark": "vmlu",
+        "score_mean": None,
+        "score_stderr": None,
+    }
+    assert result["metrics"] == {}
+    assert result["format_rate"] is None
+    assert result["truncation_rate"] is None
+    assert result["n_problems"] == 2
+    assert result["n_no_answer"] == 0
+    assert result["submission"] == str(tmp_path / "submission" / "vmlu.csv")
+    assert (tmp_path / "submission" / "vmlu.csv").read_text() == (
+        "id,answer\n01-0001,A\n01-0002,C\n"
+    )
+
+    dev = [
+        _vmlu_sample("01-0001", 1, "A", {"lenient": 1.0}),
+        _vmlu_sample("01-0001", 2, None, {"lenient": 0.0}),
+        _vmlu_sample("01-0002", 1, "C", {"lenient": 0.0}),
+        _vmlu_sample("01-0002", 2, "B", {"lenient": 1.0}),
+    ]
+    dev_result, dev_results = write("vmlu_dev", dev)
+    assert json.loads(dev_results.read_text())["score_mean"] == 0.5
+    assert dev_result["format_rate"] == 0.75
+    assert dev_result["metrics"]["lenient"]["pass@2"] == 1.0  # type: ignore[index]
+    assert "submission" not in dev_result
+    assert not (tmp_path / "submission" / "vmlu_dev.csv").exists()
+
+    console = Console(record=True, width=200)
+    print_table([result, dev_result], BENCHMARKS, console)
+    lines = console.export_text().splitlines()
+
+    def cells(name: str) -> list[str]:
+        line = next(line for line in lines if f" {name} " in line)
+        return [cell.strip() for cell in line.split("│")[1:-1]]
+
+    # Benchmark, Metric, Score, Strict, Lenient, pass@2 (strict), Format,
+    # Truncated, Problems, Repeats
+    assert cells("vmlu") == [
+        "vmlu",
+        "maj@k, scored on vmlu.ai",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "2",
+        "2",
+    ]
+    assert cells("vmlu_dev") == [
+        "vmlu_dev",
+        "accuracy",
+        "50.00 ± 0.00",
+        "-",
+        "50.00 ± 0.00",
+        "-",
+        "75.0",
+        "0.0",
+        "2",
+        "2",
+    ]
+
+
+def test_ensure_data_never_downloads_a_dataset_that_is_not_on_the_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_eval.benchmarks.vmlu_tasks import VMLU_DEV
+
+    calls = tmp_path / "calls.log"
+    hfd = tmp_path / "hfd.sh"
+    hfd.write_text(f'#!/bin/bash\necho "$@" >> {calls}\n')
+    monkeypatch.setenv("PATH_TO_CUSTOM_HFD", str(hfd))
+    hub = DataSpec("org/name", "data/*.parquet")
+    with pytest.raises(DataMissingError, match="prepare_vmlu.py") as ex:
+        ensure_data([hub, VMLU_DEV], tmp_path / "data")
+    assert "org/name" in str(ex.value)
+    assert not calls.exists()
+
+
+def _prepare_vmlu_module() -> object:
+    import importlib.util
+
+    path = Path(__file__).parents[2] / "examples" / "custom_eval" / "prepare_vmlu.py"
+    spec = importlib.util.spec_from_file_location("prepare_vmlu", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_prepare_vmlu_checks_and_copies_the_official_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import zipfile
+
+    prepare: object = _prepare_vmlu_module()
+    files = {
+        "dev.jsonl": b'{"id": "01-0001"}\n',
+        "valid.jsonl": b'{"id": "01-0002"}\n',
+        "test.jsonl": b'{"id": "01-0003"}\n',
+    }
+    monkeypatch.setattr(
+        prepare,
+        "OFFICIAL_FILES",
+        {name: (hashlib.sha256(c).hexdigest(), 1) for name, c in files.items()},
+    )
+
+    def archive(name: str, members: dict[str, bytes]) -> Path:
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as zf:
+            for member, content in members.items():
+                zf.writestr(member, content)
+        return path
+
+    contents = prepare.read_archive(archive("ok.zip", files))  # type: ignore[attr-defined]
+    assert contents == files
+    destination = tmp_path / "data" / "ZaloAI-Jaist" / "vmlu_mqa_v1.5"
+    prepare.write_files(contents, destination)  # type: ignore[attr-defined]
+    assert {p.name: p.read_bytes() for p in destination.iterdir()} == files
+
+    nested = {f"vmlu/{name}": c for name, c in files.items()}
+    altered = {**files, "test.jsonl": b'{"id": "01-0004"}\n'}
+    (tmp_path / "plain.zip").write_text("not a zip")
+    for path, message in [
+        (archive("nested.zip", nested), "holds"),
+        (archive("altered.zip", altered), "differs"),
+        (tmp_path / "plain.zip", "not a zip"),
+        (tmp_path / "missing.zip", "no such file"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            prepare.read_archive(path)  # type: ignore[attr-defined]

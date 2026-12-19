@@ -138,6 +138,7 @@ def _math_benchmark(
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     )
 
@@ -156,6 +157,7 @@ BENCHMARKS = [
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     ),
     Benchmark(
@@ -171,6 +173,7 @@ BENCHMARKS = [
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     ),
     Benchmark(
@@ -186,6 +189,7 @@ BENCHMARKS = [
         judge=None,
         judge_no_thinking=False,
         aggregate=None,
+        submission=None,
         table="accuracy",
     ),
     _math_benchmark("aime26", AIME26, lambda ctx: _matharena("aime26", AIME26, ctx)),

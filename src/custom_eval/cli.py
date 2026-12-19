@@ -196,7 +196,9 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
         run_dir = resume_dir
     # unwrapped, so the path can be copied for --resume
     console.print(f"Run folder: {run_dir}", soft_wrap=True, markup=False)
-    results_path, metadata_path, raw_dir, log_dir = output_paths(run_dir)
+    results_path, metadata_path, raw_dir, log_dir, submission_dir = output_paths(
+        run_dir
+    )
 
     # eval_set reuses the logs in log_dir: finished benchmarks are kept as they
     # are, failed or interrupted ones resume (completed samples are reused,
@@ -242,6 +244,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
                         fr,
                         fm,
                         fw,
+                        submission_dir,
                     )
                 )
     print_table(results, BENCHMARKS, console)
@@ -249,6 +252,14 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
         f"Results: {results_path}\nMetadata: {metadata_path}\n"
         f"Outputs: {raw_dir}\nLogs: {log_dir}"
     )
+    for result in results:
+        if "submission" in result:
+            # unwrapped, so the path can be copied
+            console.print(
+                f"Submission ({result['benchmark']}): {result['submission']}",
+                soft_wrap=True,
+                markup=False,
+            )
     return 0 if all(r["status"] == "success" for r in results) else 1
 
 

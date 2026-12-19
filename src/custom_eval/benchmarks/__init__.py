@@ -5,6 +5,7 @@ from custom_eval.benchmarks import (
     code_tasks,
     if_tasks,
     math_tasks,
+    vmlu_tasks,
 )
 from custom_eval.benchmarks._common import Benchmark, BuildContext
 
@@ -17,6 +18,7 @@ BENCHMARKS: dict[str, Benchmark] = {
         *chat_tasks.BENCHMARKS,
         *alpaca_eval_tasks.BENCHMARKS,
         *arena_hard_tasks.BENCHMARKS,
+        *vmlu_tasks.BENCHMARKS,
     ]
 }
 """All benchmarks of the suite, by config name."""

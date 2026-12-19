@@ -42,6 +42,14 @@ repeats. Returns the metric entries (each with `mean`, `stderr` and, with
 several repeats, `per_repeat`) and other fields (e.g. counts) for the
 benchmark's `results_metadata.jsonl` line."""
 
+Submission = Callable[[list[list[EvalSample]]], tuple[str, dict[str, Any]]]
+"""Builds a benchmark's submission file, for a benchmark scored by an official server.
+
+Called with the samples grouped by problem (problems in dataset order, each
+problem's samples in repeat order). Returns the file's text, written to
+`submission/<benchmark>.csv` in the run folder, and other fields (e.g. counts)
+for the benchmark's `results_metadata.jsonl` line."""
+
 
 @dataclass(frozen=True)
 class Benchmark:
@@ -51,9 +59,9 @@ class Benchmark:
     `metrics` (each 0.0 or 1.0 per sample). With `has_format`,
     `Score.metadata["format_followed"]` records whether the final output has
     the benchmark's answer format (math: a `\boxed{}`; code: a fenced code
-    block). With `instruction_level`, `Score.metadata` also holds, for each
-    check `c` in (`strict`, `loose`), the list `f"follow_{c}"` of
-    per-instruction verdicts.
+    block; VMLU: a choice letter its lenient parse finds). With
+    `instruction_level`, `Score.metadata` also holds, for each check `c` in
+    (`strict`, `loose`), the list `f"follow_{c}"` of per-instruction verdicts.
 
     Attributes:
         name: Name used in run configs.
@@ -64,9 +72,16 @@ class Benchmark:
             `hh_helpful_winrate` has `WINRATE_METRICS`; empty when `aggregate`
             computes every metric.
         headline: Key reported as the benchmark's score (the terminal tables'
-            Score column, `results.jsonl`).
+            Score column, `results.jsonl`). None for a benchmark that is not
+            scored locally (`vmlu`: the official server scores its
+            `submission`): it then reports no metric and no format or
+            truncation rate (`-` in every result column of the table, `null` in
+            the results files).
         headline_lenient: Key shown in the accuracy table's lenient column
-            (None when the benchmark has a single extraction, e.g. code).
+            (None when the benchmark has a single extraction, e.g. code). When
+            it equals `headline`, the benchmark has only a lenient score
+            (`vmlu_dev`, `vmlu_valid`), so the table's strict and pass@k
+            (strict) columns show `-`.
         label: What the headline measures, for the accuracy table.
         instruction_level: Whether instruction-level accuracies are reported.
         has_format: Whether the benchmark has an answer format, so a format
@@ -81,6 +96,8 @@ class Benchmark:
             and stops before anything runs if it is not there.
         aggregate: Computes the metrics that are not per-sample means (e.g.
             AlpacaEval's length-controlled win rate), or None.
+        submission: Builds the benchmark's submission file (`vmlu`: the
+            majority-voted answers, uploaded to vmlu.ai), or None for none.
         table: Terminal table showing the benchmark: `accuracy` (strict,
             lenient, pass@k) or `winrate` (win rates vs a reference).
     """
@@ -89,7 +106,7 @@ class Benchmark:
     data: tuple[DataSpec, ...]
     build: Callable[[BuildContext], Task]
     metrics: tuple[str, ...]
-    headline: str
+    headline: str | None
     headline_lenient: str | None
     label: str
     instruction_level: bool
@@ -97,6 +114,7 @@ class Benchmark:
     judge: Literal["sampling", "official"] | None
     judge_no_thinking: bool
     aggregate: Aggregate | None
+    submission: Submission | None
     table: Literal["accuracy", "winrate"]
 
 

@@ -514,6 +514,7 @@ BENCHMARKS = [
         judge="official",
         judge_no_thinking=True,
         aggregate=alpaca_eval_metrics,
+        submission=None,
         table="winrate",
     ),
 ]

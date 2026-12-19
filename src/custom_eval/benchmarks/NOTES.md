@@ -792,6 +792,236 @@ excluded, as everywhere). There is no answer format.
   `prompt_loose`, `inst_strict` and `inst_loose`; the table shows one IF
   score, the headline.
 
+## Multiple choice (Vietnamese)
+
+### vmlu, vmlu_dev, vmlu_valid
+VMLU's Vi-MQA v1.5 (ZaloAI and JAIST; vmlu.ai, GitHub `ZaloAI-Jaist/VMLU`,
+ACL 2025 paper "VMLU Benchmarks"). Code: `vmlu_tasks.py`,
+`examples/custom_eval/prepare_vmlu.py`.
+
+**Data.** Not on the Hugging Face Hub. vmlu.ai's Download section serves it to
+a logged-in account only (the button posts the account's id to
+`api.zalo.ai/v1/vmlu/download_dataset?name=mqa&version=1.5`). Third-party Hub
+copies (ura-hcmut/vmlu_vi, vilm/vmlu_val, tridm/VMLU, vinhnq29/zalo_vmlu,
+vmt311/vmlu, Elfsong/VMLU) hold three files of the same sizes. The user
+supplied the archive downloaded with their account (2026-12-19):
+`vmlu_mqa_v1.5.zip`, 869,284 bytes, sha256 `677e78e4…abff6ef`, three files
+at its top level (no folder), dated 2023-10-17:
+- `dev.jsonl`: 303 rows (`id`, `question`, `choices`, `answer`), sha256
+  `e4eb5a51…e3c1f0b`;
+- `valid.jsonl`: 744 rows, the same fields, sha256 `02082d08…e5e8c`;
+- `test.jsonl`: 9,833 rows without `answer`, sha256 `f625e503…aa3e`.
+
+Checked 2026-12-19:
+- Per subject, dev + valid + test equals the official README's 58-subject
+  table (10,880 questions). Ids are `SS-NNNN` (subject, number), unique within
+  and across the files. Every file lists the subjects in the same order (28,
+  24, 22, ...), ids increasing within a subject.
+- Every choice starts `A. `, `B. `, ... in order; 3 to 5 choices (dev
+  15/286/2 questions with 3/4/5, valid 27/717/0, test 405/9,210/218).
+- The text is NFC, without BOM, CRLF or surrounding whitespace.
+
+Dataset quirks, kept verbatim (the official evaluation sends them as they
+are):
+- 4 soft hyphens (U+00AD): valid 23-0011, test 23-0031 and 01-0195.
+- Tabs in 6 test rows.
+- 6 pairs of identical questions with identical choices: test 56-0035/57-0120,
+  56-0038/57-0081, 56-0041/57-0076, 56-0048/57-0111, 56-0052/57-0070 (subjects
+  56 and 57), and dev 56-0004 = test 57-0166. 190 question texts appear more
+  than once (519 rows), mostly with different choices.
+- 40 questions have two or more identical choice texts (dev 1, valid 3, test
+  36); test 10-0157 has four identical choices.
+- The official README's "LaTeX example from dev.jsonl", 58-0006, is in
+  `valid.jsonl`, and is a different question there.
+
+**User decisions (2026-12-19).**
+- Data: a standalone script (bash or Python) takes the raw archive from
+  vmlu.ai, uncompresses it into a folder the user can choose (default: the
+  example config's `data_dir`) and does whatever preprocessing the data needs.
+- Three benchmarks: `vmlu` (the official test, submitted to vmlu.ai),
+  `vmlu_dev` and `vmlu_valid` (scored locally). The user first described "a
+  dev and an official" set; told that the archive holds three files, they
+  asked for all three.
+- User message: the question and its choices, verbatim. None of the official
+  prompts' wording is sent: the leaderboard code's "Chỉ đưa ra chữ cái đứng
+  trước câu trả lời đúng (A, B, C, D hoặc E) của câu hỏi trắc nghiệm sau:" is
+  a format instruction, which the suite never adds; its "Đáp án: " cue and the
+  paper's "Trả lời câu hỏi trắc nghiệm. / Câu hỏi: / Các lựa chọn: / Đáp án
+  đúng là:" (Table 10) were offered and not chosen.
+- Answers are parsed leniently: "the current lenient parser, plus a
+  collection of Vietnamese answer indicators", taken from what models
+  commonly write (looked up in published model outputs). The parser is
+  exclusive to the three VMLU benchmarks: it lives in `vmlu_tasks.py` and
+  nothing else uses it.
+- `vmlu` is not evaluated locally, so all its columns are `-` (null).
+- `vmlu`'s result is a majority-voted@k (k = repeats) file in the directly
+  submittable format. Answers that are not parsable (even leniently) do not
+  vote: with 10 repeats, 7 of them unparsable, the vote is among the other 3.
+
+**The preparation script.** Finding (2026-12-19): the files need no
+conversion; they already are the JSON lines the suite reads. So the script
+checks them and puts them in place. Not specified, chosen (**unreviewed**):
+- Python with the standard library only (`zipfile`): `unzip` may be missing
+  from the vLLM image, and the script must not need this repository's
+  packages.
+- Destination `<data_dir>/ZaloAI-Jaist/vmlu_mqa_v1.5/`: the suite's
+  `<org>/<name>` layout, with the official GitHub owner and the archive's
+  name. `--data-dir` is read from the current directory, as `custom-eval`
+  reads `data_dir`; its default is the example config's
+  `../../data/inspect_ai_benchmarks`.
+- Each file's sha256 is pinned: another version or a damaged download is
+  refused and nothing is written. The archive must hold exactly the three
+  files at its top level.
+- Each file is written under a temporary name, then renamed; existing files
+  are replaced; the archive is left alone.
+- `DataSpec.prepare` (new): a dataset with it is never fetched with `hfd.sh`.
+  When its files are missing, the run stops before anything runs (exit 2)
+  and prints the script's command, also with `PATH_TO_CUSTOM_HFD` set.
+
+**The lenient parser** (`parse_vmlu_answer`). The current lenient path is
+Inspect's math answer extraction (`inspect_ai.scorer._math._answer_candidates`,
+which math's `lenient` uses without a `\boxed{}`): the last `\boxed{}`, then
+the text after the last answer marker, then the whole output, then its last
+line. VMLU reads each of them for a choice letter, through Inspect's own
+`_boxed_candidates` and `_ANSWER_MARKER`. Not specified, chosen
+(**unreviewed**):
+- Vietnamese indicators join the marker step, in two shapes:
+  - the letter after: `đáp án` / `câu trả lời` / `trả lời` / `phương án` /
+    `lựa chọn`, optional qualifiers (`đúng`, `chính xác`, `cuối cùng`,
+    `phù hợp`, `nhất`, `phải`, ...), then `là` or `:`; `kết luận (cuối cùng):`;
+    `chọn (đáp án | phương án | câu | ý)`;
+  - the letter before: `phương án X là đáp án / câu trả lời / phương án /
+    lựa chọn` + up to 3 words + `đúng` / `chính xác` / `phù hợp` /
+    `thích hợp` / `hợp lý` / `tốt nhất`, none of the words a negation
+    (`không`, `chưa`, `chẳng`, `sai`, `kém`, `ít`); the option's text may
+    stand between the letter and `là` (`phương án C. Việt Trì là đáp án
+    đúng`).
+- The last indicator that names a letter wins. Inspect takes the last marker
+  even when it holds nothing usable; on the Gemini outputs below, the earlier
+  letter-naming indicator agrees with the model's own answer.
+- After a Vietnamese indicator, the letter must be on the same line. Reading
+  the next line too added 7 letters on the trajectories, 6 of them wrong
+  (`So sánh với các mức ở lựa chọn:` then `- A. ...`). Inspect's English marker
+  keeps its own behavior (it swallows the whitespace after it, line breaks
+  included).
+- Inspect's "last delimited math" and "last number" candidates are left out:
+  `$A$` (a set or a point named A) or a number is not a choice.
+- The whole output counts when it is one line naming a letter (`B`,
+  `B. <the option's text>`); a last line, then a first line, counts when it is
+  the letter alone. The first line is an addition (VMLU's leaderboard code
+  reads the first character).
+- Only capital letters, only the question's letters (`E` names nothing in a
+  4-choice question). A letter followed by more letters names nothing (`A, C`,
+  `A/B/C/D`, `A và C`, `A hoặc B`). The output is NFC-normalized first.
+- Not an indicator: `lựa chọn` (option) is not `chọn` (choose), nor is `không
+  chọn`; `các` / `từng` / `những` / `mỗi` / `hai` / `ba` / `bốn` before the noun
+  open a list of options (`Xem xét từng phương án:`), not an answer.
+- A line that is a letter alone may carry closing markup, not more text:
+  `A. *`, an option cut off by `max_tokens`, is not an answer (found by the
+  end-to-end check below).
+
+Where the indicators come from (2026-12-19): the last letter-stating phrase of
+each response in published Vietnamese multiple-choice generations, counted:
+- tisu1902/vmlu-distill-gemini-2.0-flash-thinking: Gemini 2.0 Flash Thinking
+  on the 1,047 VMLU dev and valid questions, reasoning in Vietnamese (992 with
+  a `<think>` block). Most frequent: `Kết luận: Phương án X` (148),
+  `đáp án đúng là X` (147), `đúng là phương án X` (63), `Vậy, phương án X`
+  (53), `tôi chọn phương án X` (44), `đáp án chính xác là X` (36), `(sẽ) chọn
+  phương án X` (43). Letter first: `phương án X là đáp án chính xác` (91),
+  `... đáp án đúng` (69), `... đáp án đúng nhất` (53), `... đáp án phù hợp`
+  (32), `... câu trả lời đúng` (21), `... phương án phù hợp` (16).
+- VietTung04/vmlu-cot-explanation (1,040 CoT explanations of VMLU dev and
+  valid questions): `Vậy đáp án đúng là: X` (410), `the correct answer is: X`
+  (279), `Xác định đáp án đúng: X` (43).
+- unicorn-team/Vietnamese-Education-Reasoning-Chat (4,128 assistant turns):
+  `Đáp án: X`, `Đáp án đúng: X`, `Chọn (đáp án) X`, `đáp án đúng (phải) là X`.
+- studyforptd/VNHSGE-processed-dpo (9,458 answers to Vietnamese graduation
+  exam questions): one-line `X. <the option's text>`.
+
+Measured with the final parser (2026-12-19):
+- Gemini's reasoning alone (what a model without a reasoning parser writes in
+  its output): a letter in 909 of 992; it equals the model's own boxed answer
+  in 908. In the other, the reasoning concludes B and the box says A.
+- Gemini's final answers (`<answer>\boxed{X}</answer>`, some
+  `\boxed{X. <text>}`): 992 of 992 read from the box, 817 correct.
+- CoT explanations: 790 of 1,040 parsed, 769 equal to the gold. Of the other
+  21, 18 state that wrong letter themselves (e.g. `the correct answer is: D.
+  Đồng bằng Sông Cửu Long` for gold C). In 3 the parser misses the
+  conclusion: `Xác định đáp án đúng dựa trên so sánh: B` (words outside the
+  qualifier list) and a conclusion without a letter, where an earlier
+  `lựa chọn: A ...` line counts instead; and a self-correction in parentheses,
+  `(Wait, no! The correct answer is actually B ...)`.
+- VNHSGE: 500 of 500 one-line answers read correctly.
+- No letter read from 1,084 VMLU explanations that name none
+  (VietTung04/vmlu-alpaca-instruct).
+- Speed: median 0.43 ms per real output (max 1.3 ms); 2.4 M characters in
+  0.16 s; adversarial inputs (indicator spam, nested boxes, long markup) of up
+  to 1 M characters in at most 0.31 s, as at most 256 characters are read
+  after each indicator. So the parse runs in the event loop: a score worker's
+  round trip costs more.
+
+**Scores and outputs.** Not specified, chosen (**unreviewed**):
+- `vmlu_dev`, `vmlu_valid`: one score, `lenient` (the lenient answer is the
+  gold letter), the mean over (problem, repeat) pairs as everywhere. vmlu.ai
+  reports the average of its 4 categories (STEM, Social Science, Humanities,
+  Others) instead; not reproduced. In the table the score is in the Lenient
+  column, and Strict and pass@k (strict) show `-` (there is no strict score);
+  pass@k of `lenient` is in `results_metadata.jsonl`.
+- Their format rate: the share of outputs with a lenient answer (the user's
+  "parsable").
+- `vmlu`: "all columns" read as every result column (Score, Strict, Lenient,
+  pass@k, Format, Truncated); Problems and Repeats are shown.
+  `results.jsonl` holds nulls; `results_metadata.jsonl` has `metrics: {}`,
+  `format_rate` and `truncation_rate` null, `mean_output_tokens` as usual,
+  plus `submission` (the file's path) and `n_no_answer` (questions submitted
+  without an answer).
+- The submission file: `submission/vmlu.csv` in the run folder, in the format
+  of the official README's "How to submit": header `id,answer`, one
+  `id,LETTER` line per question in `test.jsonl` order, UTF-8 without BOM, `\n`
+  line ends, capital letters (the README's example; the official `test_gpt.py`
+  writes lowercase). A tie goes to the tied letter given first (the lowest
+  repeat). A question without any parsable answer gets an empty answer
+  (`id,`), as `test_gpt.py` writes an unparsable reply. Written only when
+  `vmlu` succeeded; its path is printed at the end of the run.
+- New `Benchmark` fields: `submission` (builds the file), and `headline` may
+  be None (not scored locally: no metric, no format or truncation rate).
+- Sample metadata `n_choices`; `Score.metadata` holds `parsed_by` (the rule
+  that found the answer) and, for `vmlu_dev` and `vmlu_valid`,
+  `format_followed`.
+- The build checks the official file sizes (303, 744, 9,833), the choice
+  prefixes, and that every gold letter is among its question's choices.
+
+Deviations from the official evaluation:
+- Prompt: none of the official prompts' wording (user decision above).
+- Answer: read leniently, not as the leaderboard code's first character
+  (`test_gpt.py`: `x[0].lower()`, then everything but `abcde` removed) or
+  `test_prompt.py`'s single generated token.
+- Sampling: the user's; the leaderboard code uses temperature 0 and one
+  answer per question.
+
+**End-to-end verification (2026-12-19).** Against a mock vLLM server (13
+answer styles, seeded) on the real VMLU files, config aime24 + the three
+VMLU benchmarks, 3 repeats, seed 5, a VMLU system prompt:
+- Run 1: exit 0; 32,730 requests, each [system, user] with the system prompt
+  verbatim, seeds 5-7. vmlu_dev 16.06 ± 1.14 (format 67.9, truncated 6.9),
+  vmlu_valid 17.34 ± 0.81 (format 68.3, truncated 8.8); vmlu all `-`, 9833
+  problems, submission path printed. 16m37s wall time, about 7 minutes of it
+  finalizing the 29,499-sample vmlu log; RSS about 5.2 GB.
+- It found one parser mismatch in 32,640 outputs: a truncated
+  "Xét từng phương án:\nA. *" read as A. Fixed (closing markup only after the
+  letter or period) with a regression test; re-parsing all 32,640 outputs
+  with the fixed parser leaves no other difference.
+- An offline check of run 1's files passed: raw files repeat-major in
+  dataset order with the right user messages and targets; metrics,
+  per-repeat values, pass@3, format and truncation rates equal a
+  recomputation; `submission/vmlu.csv` (9,833 rows, 300 empty, 4,415 ties)
+  equals the majority vote of the recorded answers, UTF-8, no BOM, LF; vmlu's
+  scores, metrics, format and truncation rates are null, `n_no_answer` 300.
+- Missing data with a recording fake hfd: exit 2, every missing file listed
+  (VMLU's with the preparation hint), hfd never called, no run folder.
+- Not done: a full run on the final code, and a kill -9 + `--resume` run.
+  Both were stopped before they finished.
+
 ## Chat (LLM judge)
 
 ### hh_helpful_winrate
