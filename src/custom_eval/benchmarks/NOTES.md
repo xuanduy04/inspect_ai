@@ -14,6 +14,10 @@ Rules for agents:
 - Items marked **unreviewed** have not been reviewed by the user. The user
   reviews them one benchmark at a time; record the decision here when they do
   (and drop the marker).
+- Record only what is currently true and decided. No fixed-bug stories (keep
+  the rule and one line on why), no superseded runs, no stale open items, no
+  minor details nobody needs. Update an entry in place instead of appending
+  to it.
 
 ## Suite-wide (every benchmark)
 
@@ -106,19 +110,11 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
     request; `output_raw/` is unchanged and `results.jsonl` differs only in
     `log`. A changed system prompt, a folder holding no run, and a server
     serving another model are refused (exit 2) before any request.
-  - `max_generation_workers: 100000` kept at most 1,000 requests in flight
-    (2,470 queued), Inspect's HTTP pool size; with
-    `INSPECT_HTTP_POOL_CONNECTIONS=5000` all 2,470 were in flight.
 - HTTP pool (2026-11-25, user request): `max_generation_workers` also raises
   the client's connection pool to its own size (`pool_limits` in
   `model.py`; never lowered below Inspect's 1,000 or
   `INSPECT_HTTP_POOL_CONNECTIONS`). Mock server, 30 s per request, 2,470
-  requests: 100000 workers put all 2,470 in flight; 256 workers, 256. Each
-  request in flight holds a socket: under an open-file soft limit of 1,024,
-  runs with 1,000 or 2,470 in flight failed with `OSError(24, 'Too many open
-  files')` (one benchmark ended in `error`), one with 256 succeeded. So a
-  node needs `ulimit -n` well above the requests in flight; the suite does
-  not raise it.
+  requests: 100000 workers put all 2,470 in flight; 256 workers, 256.
 - Concurrency (2026-11-24, from the user's request to separate generation and
   scoring pools): generation is capped by `max_generation_workers`, scoring
   by `max_score_workers` (math checks and IFEval/IFBench checks run in that
@@ -128,20 +124,10 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
   holds a generation worker. Verified with a mock server (64 generation
   workers, fast generations): idle generation capacity while requests waited
   went from 34% to 6%; per-sample scores identical to before.
-- Bug fixed 2026-11-25, reported by the user from the GPU server. Run from
-  a terminal, every math and IFEval/IFBench sample failed with
-  `ValueError: bad value(s) in fds_to_keep`; code benchmarks were fine.
-  - Cause: Inspect's default display (Textual, used when stdout is a
-    terminal) replaces `sys.stderr` with an object whose `fileno()` is -1.
-    The first score-worker start launched multiprocessing's resource
-    tracker, which passes `sys.stderr.fileno()` to `fork_exec`, and -1 is
-    refused.
-  - Fix: `configure_score_workers` starts the tracker, before the display
-    starts.
-  - Earlier checks missed it because they ran with `INSPECT_DISPLAY=none` and
-    no terminal. Reproduced in a pseudo-terminal with the default display
-    (aime24 and ifeval: `error` before, `success` after, with the same
-    verdicts as without a terminal).
+- Score workers: `configure_score_workers` starts multiprocessing's resource
+  tracker before Inspect's display starts, because under the Textual display
+  (`sys.stderr.fileno()` is -1) a tracker started later makes every worker
+  start fail with `ValueError: bad value(s) in fds_to_keep`.
 - Per-benchmark system prompts (2026-11-28, user request: run the general
   and the IF configs as one run, the IF benchmarks under their own prompt;
   the user chose this over running several configs at once). User
@@ -167,10 +153,6 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
     `default_system_prompt` or `benchmark_system_prompts` was refused
     (exit 2), and so was a key not in `benchmarks` (before any request, no
     run folder).
-  - A run folder made by the previous code is refused by the new code,
-    because its `config.yaml` has `system_prompt`. With that key renamed in
-    that `config.yaml`, a run killed with `kill -9` after 807 of 1,035
-    requests resumed with the remaining 236: the old logs were reused.
   - The merged example configs give exactly the prompts and other values of
     the four files they replace.
 - Command-line `-u`/`--url` and `-m`/`--model`, and the saved config
@@ -185,9 +167,7 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
   `config.yaml` is written in `RunConfig` key order without comments (YAML
   anchors written out in full, multi-line strings as block literals) and is
   not rewritten by a resume; the refusal names both models
-  (`changed: model (a -> b)`). Run folders made before this change whose
-  config had no `model` are refused (`changed: model`) until `model: <id>`
-  (the id in their `run.jsonl`) is added to their `config.yaml`. Checked
+  (`changed: model (a -> b)`). Checked
   2026-11-28 on mock servers with the real aime24 and ifeval files:
   - `-u` over a dead `url` in the file ran on the given server. The saved
     `config.yaml` held that URL and `model: mock/model`, no comments, and
@@ -202,8 +182,6 @@ Definitions are in `README.md` ("How answers are scored"). Choices behind them,
     refused (`changed: model (mock/model -> other/model)`).
   - A file without `url` was refused without `-u` and ran with it; `-m`
     picked one model on a server serving two.
-  - A run folder of the previous code (its `config.yaml` without `model`) was
-    refused, and resumed with no request once `model: mock/model` was added.
 - The URL as a positional argument (2026-11-28, user request):
   `custom-eval <config> [URL] [options]` does the same as `-u`. User
   decisions: positional arguments come before the options; giving both a
@@ -239,10 +217,8 @@ timeout errors the sample). An answer is checked in the worker call that also
 parses the targets (every target in the suite parses in at most 0.12 s), so
 parsed targets never cross processes: unpickling rebuilds a SymPy expression
 evaluated (`Mul(-1, 2)` becomes `-2`), and the checker compares tuples, sets
-and intervals structurally. Sending parsed targets to the workers (the
-2026-11-24 pool change, fixed the same day) scored 12 MATH-500 gold answers
-and HMMT Feb 2025 #10 wrong against themselves (`(-2,1)`, `3 \pm 2 \sqrt{2}`,
-`x \in [-2,7]`, two roots).
+and intervals structurally, so a target parsed in another process no longer
+equals the same answer parsed here.
 
 Strict and lenient. User decision (2026-12-01): `strict` reads the last
 `\boxed{}` (before, the run's answer markers); `lenient` is unchanged: the
@@ -308,8 +284,7 @@ mock server:
     MATH-500's 6 such golds), `[-2, 7]` for `x \in [-2,7]` (4), `10\%` for a
     "by what percent" question (4), `E` for `\text{(E)}` (4), `(3/2, -13)`
     (1), and `-2, 1` for `1,-2` (1). math-verify rejects
-    `12^{\mathrm{th}}` for 12 (3), which the suite accepts. The 2,000th
-    output errored (the `check_answer` bug below).
+    `12^{\mathrm{th}}` for 12 (3), which the suite accepts.
     With the math500 extra targets (see math500), on all 2,000 outputs, the
     two agree on 1,988: 24 of the 33 now pass; the suite still rejects
     `[-2, 7]` (4), `10\%` (4) and `(3/2, -13)` (1).
@@ -319,27 +294,12 @@ mock server:
   numbers are ordered (`5,3` fails for `3,5`; MATH-500's "find all" golds
   `1,-2` and `-2,1` are affected); lists with LaTeX are not
   (`-\sqrt{2}, \sqrt{2}` passes for `\sqrt{2}, -\sqrt{2}`).
-- Bug fixed 2026-11-25 (`check_answer`), at the user's request. The checker
-  raised `_MathLimitError` instead of returning a verdict in two places
-  outside the `try` that turns its parse and limit errors into a status:
-  - the size check on the whole output (over 1,000,000 characters);
-  - the fallback that retries an unmatched prose answer's other candidates
-    (one over 4,096 characters, or nested too deeply).
-
-  `_check` caught only `TimeoutError`, so the sample errored. Its retries
-  regenerated the answer (the same one, with a seed), and then the benchmark
-  ended in `error`. That happened on 22 of the 31,374 real outputs above: long
-  outputs without a final-answer marker, checked whole on the lenient path
-  with the reasoning left in the content. Every run holding one reported its
-  benchmark as `error`. `check_answer` now turns these errors into the
-  checker's own statuses (`answer_limit`, `answer_parse_error`), so the answer
-  scores wrong. Inspect 0.3.291 and 0.3.292 have the same gap in their own
-  `math()` scorer.
-
-  Re-running all 8 real-output runs: every benchmark succeeds, and the 22
-  outputs score 0 (`answer_limit`). Every other score is unchanged. Two
-  hmmt_feb26 #7 answers went from `answer_timeout` to `incorrect` (0 both
-  times) because their check finished within the 10 s budget this time.
+- Checker errors: `check_answer` turns the parse and limit errors that
+  Inspect's checker raises outside its own `try` (the size check on the whole
+  output; the fallback over an unmatched prose answer's other candidates)
+  into the statuses `answer_limit` / `answer_parse_error`, because otherwise
+  the sample errors and its benchmark ends in `error`; the answer scores
+  wrong.
 
 ### math500
 `HuggingFaceH4/MATH-500`, `test.jsonl`; id = `unique_id`. Gold answers
@@ -410,7 +370,7 @@ License CC BY-NC-SA 4.0.
 Verified 2026-11-23: every gold answer, wrapped in the markers, scores 1 strict
 and lenient; equivalent forms were also accepted (`74` for `74^\circ`, roots in
 the other order, `\frac{17}{2}` for `8.5`, `33,124,147`). Re-checked
-2026-11-24 after the worker fix (see Math).
+2026-11-24 (see Math).
 Re-checked 2026-11-25 against MathArena's graded outputs (see Math).
 - Some of MathArena's hmmt_nov25 #20 output rows were graded against a
   typo'd gold (`\frac{sqrt{7} + 1}{2}`); the dataset's gold is right.
@@ -464,19 +424,15 @@ copy does not have. Inspect's checker compares numbers within a relative
 1e-10. So an answer rounded otherwise than the gold (`2.778e-6` for
 `2.7778e-6`) scores wrong here and right there.
 
-Verified 2026-12-19, every gold through the real scorer, before the extra
-targets (below):
-- 270 golds score 1 strict and lenient as `\boxed{gold}`, 0 strict and 1
-  lenient in prose without a box, and a wrong answer scores 0/0. The
-  exceptions were #72 and #269.
+Verified 2026-12-19, every gold through the real scorer (the full re-check
+with the extra targets is under olympiadbench):
 - The 58 golds in e-notation (`4.5e33`) accept `4.5 \times 10^{33}` (also
   followed by a unit, `\mathrm{~cm}`) and `4.5 \cdot 10^{33}`. The 129 plain
   numbers accept a unit after them (`1.6 \text{ cm}`, `1.6 \mathrm{~cm}`).
 - Golds in unusual notation accept the usual LaTeX: `-\frac{1}{3}` for `-1./3`
   (#38), `-\frac{3}{2}` for `-3./2` (#49), `e^{a t}` forms for `\exp{a*t}`
   (#71, #95), `\arcsin\left(1.3 \sin \theta_w\right)` for
-  `\arcsin{1.3 \sin{\theta_w}}` (#35). Not #5 (below).
-- Through the CLI on a mock server: see olympiadbench.
+  `\arcsin{1.3 \sin{\theta_w}}` (#35).
 
 Extra accepted answers, added 2026-12-19 at the user's request ("add extra
 accepted answers like MATH-500", after these golds were escalated):
@@ -485,10 +441,9 @@ evaluation, with MATH-500's rules (see math500). Each extra is the gold in a
 notation the checker reads; the extras are **unreviewed**.
 - #269, gold `E_{1},E_{2}` ("list the possible result(s) of your
   measurement"). The checker cannot parse a braced subscript on `E` or `e`
-  (`E_{1}`; `F_{1}` and `x_{1}` parse), so the target did not parse, the
-  sample errored and `minerva_math` ended as `error` in every run. Extra
-  `E_1,E_2`: `E_1, E_2` scores 1; `E_1`, the expectation value and a third
-  result score 0. `E_{1}, E_{2}`, the gold's own notation, still cannot be
+  (`E_{1}`; `F_{1}` and `x_{1}` parse), so the gold alone does not parse.
+  Extra `E_1,E_2`: `E_1, E_2` scores 1; `E_1`, the expectation value and a
+  third result score 0. `E_{1}, E_{2}`, the gold's own notation, still cannot be
   parsed as an answer and scores 0; no target can change that.
 - #72, gold `x_{0} \cos (\omega t)+$ $\dot{x}_{0} \sin (\omega t) / \omega`
   (a stray `$ $`), so the answer without it scored 0. Extra: the gold without
@@ -558,11 +513,8 @@ and ×100. Inspect's checker instead:
   rejects `4.2\%`, which reads as 0.042, as MATH-500's `10\%` does.
 
 Verified 2026-12-19, before the extra targets (below):
-- Every gold through the real scorer: 667 of 675 score 1 strict and lenient
-  as `\boxed{gold}` with its `$` removed, 0 strict and 1 lenient in prose
-  without a box, and a wrong answer scores 0/0. The 8 exceptions are the 7
-  problems of the extra targets and #1965. With the `$` kept inside the box,
-  19 lists of `$...$` parts fail.
+- Every gold through the real scorer with its `$` kept inside the box: 19
+  lists of `$...$` parts fail.
 - Through the CLI on a mock vLLM server, minerva_math and olympiadbench
   together. Setup: an empty data dir, `PATH_TO_CUSTOM_HFD` set to a stub that
   logs its arguments, 2 repeats, seed 5, a system prompt holding `{name}`, a
@@ -570,12 +522,8 @@ Verified 2026-12-19, before the extra targets (below):
   removed).
   - Both repos were fetched with `<repo> --dataset --local-dir
     <data_dir>/<repo>`, and `data/test-00000-of-00001.parquet` was read.
-  - All 1,930 requests carried [system, user], with the system prompt verbatim
+  - Every request carried [system, user], with the system prompt verbatim
     and seeds 5 and 6, and no Authorization header.
-  - Every sample scored as above: minerva_math #72 and olympiadbench's 7 score
-    0. #269 and #2045 error in both repeats (20 requests each, from the
-    retries), so both benchmarks end as `error` with that target's parse
-    error, and the run exits 1.
 
 Extra accepted answers, added 2026-12-19 at the user's request (as
 minerva_math): `OLYMPIADBENCH_EXTRA_TARGETS` (`math_tasks.py`), with
@@ -587,10 +535,9 @@ extras are **unreviewed**.
   list. A missing, changed or extra element still scores 0, and so does
   another order, as for every list (see the deviations above).
 - #2045, gold `$t(0,4]$` ("determine all positive real numbers t";
-  `t \in (0,4]` without the `\in`): the target did not parse, the sample
-  errored and `olympiadbench` ended as `error` in every run. Extra `(0,4]`:
-  `(0, 4]` and `t \in (0,4]` score 1; `(0,4)`, `[0,4]`, `0<t<4`, `t < 4` and
-  `4` score 0.
+  `t \in (0,4]` without the `\in`): the gold alone does not parse. Extra
+  `(0,4]`: `(0, 4]` and `t \in (0,4]` score 1; `(0,4)`, `[0,4]`, `0<t<4`,
+  `t < 4` and `4` score 0.
 - Not extras: answer forms the checker rejects against any gold of their
   kind, so not because of these golds' notation. They score 0: `0 < t \leq 4`
   and `t \leq 4` for #2045 (extras for them were tested and accepted no wrong
@@ -706,18 +653,15 @@ Re-checked 2026-11-25:
   the reference time) on GitHub `master` and max(1 s, 4x) in its PyPI
   release 0.3.1, and caps a task at 60 s (+1). The slowest reference program
   (HumanEval/139) takes about 8 s here.
-- HumanEval/32 (`find_zero`): the shipped test line
-  `assert _poly(*candidate(*inp), inp) <= 0.0001` raises for every solution.
-  It is replaced by EvalPlus's own oracle, `abs(_poly(*inp, out)) <= 1e-4`
-  (`HUMANEVAL_PLUS_TEST_FIXES` in `code_tasks.py`). Even then, the reference
-  solution (Newton's method) fails 7 inputs, both in the HF copy and in the
-  official v0.1.10 release, so a Newton-style solution cannot pass this task
-  upstream either.
+- HumanEval/32 (`find_zero`): the shipped test line is replaced by
+  EvalPlus's own oracle, `abs(_poly(*inp, out)) <= 1e-4`
+  (`HUMANEVAL_PLUS_TEST_FIXES` in `code_tasks.py`), because the shipped line
+  raises for every solution. The reference solution (Newton's method) still
+  fails 7 inputs, in the HF copy and in the official v0.1.10 release.
 - The HF copy has the prompts, reference solutions and distinct inputs of the
   official release (EvalPlus `HumanEvalPlus` v0.1.10, GitHub). The release
   lists some inputs more than once (98 tasks, 1-11 extra copies); the HF copy
-  lists each once. Corrected 2026-11-25: the earlier note read this as 1-2
-  fewer inputs.
+  lists each once.
 - The HF tests compare outputs with their own `assertion`, which lacks
   EvalPlus's type and length checks. An expected float or empty list is
   compared with `np.allclose`, so a function returning `[]` or `()` passes
@@ -1109,8 +1053,7 @@ line. VMLU reads each of them for a choice letter, through Inspect's own
   chọn`; `các` / `từng` / `những` / `mỗi` / `hai` / `ba` / `bốn` before the noun
   open a list of options (`Xem xét từng phương án:`), not an answer.
 - A line that is a letter alone may carry closing markup, not more text:
-  `A. *`, an option cut off by `max_tokens`, is not an answer (found by the
-  end-to-end check below).
+  `A. *`, an option cut off by `max_tokens`, is not an answer.
 
 Where the indicators come from (2026-12-19): the last letter-stating phrase of
 each response in published Vietnamese multiple-choice generations, counted:
@@ -1199,10 +1142,8 @@ VMLU benchmarks, 3 repeats, seed 5, a VMLU system prompt:
   vmlu_valid 17.34 ± 0.81 (format 68.3, truncated 8.8); vmlu all `-`, 9833
   problems, submission path printed. 16m37s wall time, about 7 minutes of it
   finalizing the 29,499-sample vmlu log; RSS about 5.2 GB.
-- It found one parser mismatch in 32,640 outputs: a truncated
-  "Xét từng phương án:\nA. *" read as A. Fixed (closing markup only after the
-  letter or period) with a regression test; re-parsing all 32,640 outputs
-  with the fixed parser leaves no other difference.
+- Re-parsing all 32,640 outputs with the final parser changes one answer: a
+  truncated "Xét từng phương án:\nA. *", read as A by the run, has none.
 - An offline check of run 1's files passed: raw files repeat-major in
   dataset order with the right user messages and targets; metrics,
   per-repeat values, pass@3, format and truncation rates equal a
@@ -1211,8 +1152,6 @@ VMLU benchmarks, 3 repeats, seed 5, a VMLU system prompt:
   scores, metrics, format and truncation rates are null, `n_no_answer` 300.
 - Missing data with a recording fake hfd: exit 2, every missing file listed
   (VMLU's with the preparation hint), hfd never called, no run folder.
-- Not done: a full run on the final code, and a kill -9 + `--resume` run.
-  Both were stopped before they finished.
 
 ## Chat (LLM judge)
 
@@ -1615,9 +1554,7 @@ Status, as of 2026-12-17:
   on 2026-12-01. It was a `{question}`/`{response}`/`{target}` template,
   verdict markers and a verdict-to-score map.
 - Each judged benchmark hard-codes its prompt and verdict reading (user
-  decision 2026-12-01). A run folder whose `config.yaml` still has the old
-  judge keys (`prompt`, `answer`, `scores`) no longer loads; drop those keys to
-  resume it.
+  decision 2026-12-01).
 
 User decisions (2026-11-24):
 - The judge is always an open-weight model served by vLLM, or the benchmark is
@@ -1627,13 +1564,11 @@ User decisions (2026-11-24):
   multiple judges). Implement judge features only when a benchmark needs them.
 - A benchmark's reference outputs are the official ones (e.g. AlpacaEval's
   GPT-4-Turbo outputs). Custom references would no longer be that benchmark.
-- Open: verdict from token logprobs (as AlpacaEval does officially) or from a
-  sampled answer. Decide from what others do when an open-weight judge is used,
-  at implementation time. Resolved for `hh_helpful_winrate` (2026-11-30): a
-  sampled answer, thinking allowed, only `More helpful: X` read from the final
-  content. Resolved for `alpaca_eval2` (2026-12-17): the official one-token
-  logprob verdict, with the judge's thinking explicitly off. Resolved for
-  `arena_hard_v01` (2026-12-17): the official sampled judgment with its label.
+- Verdicts: `hh_helpful_winrate` (2026-11-30) reads a sampled answer, thinking
+  allowed, only `More helpful: X` from the final content; `alpaca_eval2`
+  (2026-12-17) the official one-token logprob verdict, with the judge's
+  thinking explicitly off; `arena_hard_v01` (2026-12-17) the official sampled
+  judgment with its label.
 
 AlpacaEval 2.0 facts collected 2026-11-23 (`tatsu-lab/alpaca_eval`, GitHub;
 the implemented details, checked against the code, are under alpaca_eval2):
