@@ -97,6 +97,17 @@ file (so the file may leave `url` out when you give a URL):
 custom-eval run.yaml https://gpu-node-08:8000/v1 -m Qwen/Qwen3-8B
 ```
 
+A URL without `http://` or `https://` (here, in the config's `url` or in the
+judge's `url`) gets its scheme from the server: `http://` is tried first, then
+`https://`, and the first that answers `GET /v1/models` with a model list is
+used. The full URL is what the run prints and records (`config.yaml`,
+`results.jsonl`). A wrong scheme fails at once; a host that cannot be reached
+at all waits out both tries (60 s each) before the error.
+
+```bash
+custom-eval run.yaml 172.29.217.60:8000
+```
+
 At the end the results are printed as tables, one per kind of benchmark (each
 only if the run has benchmarks of that kind). For each benchmark they show:
 - Score: the benchmark's reported number (its headline metric) as % ± stderr,
@@ -591,7 +602,7 @@ B; game 2 swaps them. In each game:
 
 | Key | Required | Meaning |
 |---|---|---|
-| `url` | yes (or on the command line) | vLLM server URL, with or without `/v1`. Requests carry no API key and skip TLS verification. A URL after the config on the command line, or `-u`/`--url`, replaces it. |
+| `url` | yes (or on the command line) | vLLM server URL, with or without `/v1`. Without `http://` or `https://`, http then https is tried (see [Quick start](#quick-start)). Requests carry no API key and skip TLS verification. A URL after the config on the command line, or `-u`/`--url`, replaces it. |
 | `model` | no | Served model id. Without it the server must serve exactly one model; with it, the model must be served. Checked via `/v1/models`. `-m`/`--model` replaces it. |
 | `default_system_prompt` | yes | Text inserted verbatim as the system message of every sample of every benchmark not in `benchmark_system_prompts`. `null` sends no system message (the chat template's default then applies). |
 | `benchmark_system_prompts` | no | System prompts of specific benchmarks, as `name: prompt`, keyed by the benchmark's name exactly as written in `benchmarks` (any other key is refused). Each replaces `default_system_prompt` for that benchmark; `null` sends no system message. To give several benchmarks one prompt without pasting it twice, use a YAML anchor: `&math_prompt` after `math500:` names its prompt, and `aime24: *math_prompt` reuses it (as in the example). |
@@ -604,7 +615,7 @@ B; game 2 swaps them. In each game:
 | `benchmarks` | yes | Benchmark names from [Benchmarks](#benchmarks). |
 | `repeats` | no (1) | Generations per problem. |
 | `sampling` | no | Request parameters. Keys left out are not sent, so vLLM's defaults (the checkpoint's `generation_config.json`) apply. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty` and `stop` are standard. Any other key (`top_k`, `min_p`, `repetition_penalty`, `chat_template_kwargs`, ...) is sent as-is in the request body. |
-| `judge` | if a judged benchmark is listed | LLM judge served by vLLM: `url` (required), `model` and `sampling` (see [LLM judge](#llm-judge)). `sampling` applies to `hh_helpful_winrate` only: `alpaca_eval2` and `arena_hard_v01` send their official parameters. |
+| `judge` | if a judged benchmark is listed | LLM judge served by vLLM: `url` (required; without a scheme it is probed like `url`), `model` and `sampling` (see [LLM judge](#llm-judge)). `sampling` applies to `hh_helpful_winrate` only: `alpaca_eval2` and `arena_hard_v01` send their official parameters. |
 
 ## Dataset files
 

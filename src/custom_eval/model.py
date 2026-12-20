@@ -24,6 +24,9 @@ REQUEST_TIMEOUT_S = 6 * 60 * 60
 DISCOVERY_TIMEOUT_S = 60.0
 """Timeout for the `/v1/models` lookup."""
 
+PROBE_SCHEMES = ("http", "https")
+"""Schemes tried, in order, for a server URL given without one (see `resolve_scheme`)."""
+
 GENERATE_CONFIG_KEYS = {
     "temperature": "temperature",
     "top_p": "top_p",
@@ -142,6 +145,41 @@ def served_models(url: str) -> list[str]:
     )
     response.raise_for_status()
     return [entry["id"] for entry in response.json()["data"]]
+
+
+def resolve_scheme(url: str) -> str:
+    """Add the scheme to a server URL that has none, by probing the server.
+
+    A URL starting with `http://` or `https://` is returned unchanged. Any
+    other URL (e.g. `172.29.217.60:8000`) is tried with each scheme in
+    `PROBE_SCHEMES`, in order, and the first that answers `GET /v1/models` with
+    a model list is used.
+
+    Args:
+        url: Server URL, with or without a scheme and a trailing `/v1`.
+
+    Returns:
+        The URL with its scheme.
+
+    Raises:
+        ModelLookupError: If the URL has no scheme and no scheme in
+            `PROBE_SCHEMES` lists models.
+    """
+    if url.lower().startswith(("http://", "https://")):
+        return url
+    errors = []
+    for scheme in PROBE_SCHEMES:
+        candidate = f"{scheme}://{url}"
+        try:
+            served_models(candidate)
+        except Exception as ex:
+            errors.append(f"{candidate}: {ex}")
+            continue
+        return candidate
+    raise ModelLookupError(
+        f"Could not list models at {url} over {' or '.join(PROBE_SCHEMES)}: "
+        + "; ".join(errors)
+    )
 
 
 def resolve_model_id(url: str, model: str | None) -> str:

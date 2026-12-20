@@ -720,6 +720,71 @@ def test_resolve_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolve_model_id("u", "lora") == "lora"
 
 
+def test_resolve_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_eval import model as model_module
+    from custom_eval.model import ModelLookupError, resolve_scheme
+
+    probed: list[str] = []
+    answering: set[str] = set()
+
+    def fake_served_models(url: str) -> list[str]:
+        probed.append(url)
+        if url.split("://", 1)[0] not in answering:
+            raise ConnectionError(f"no {url}")
+        return ["a"]
+
+    monkeypatch.setattr(model_module, "served_models", fake_served_models)
+
+    # a URL with a scheme is used as given, without a probe
+    for url in ("http://h:8000", "https://h:8000/v1", "HTTPS://h:8000"):
+        assert resolve_scheme(url) == url
+    assert probed == []
+
+    answering = {"http", "https"}
+    assert resolve_scheme("h:8000") == "http://h:8000"
+    assert probed == ["http://h:8000"]
+
+    probed.clear()
+    answering = {"https"}
+    assert resolve_scheme("h:8000/v1") == "https://h:8000/v1"
+    assert probed == ["http://h:8000/v1", "https://h:8000/v1"]
+
+    answering = set()
+    with pytest.raises(ModelLookupError) as info:
+        resolve_scheme("h:8000")
+    assert "no http://h:8000" in str(info.value)
+    assert "no https://h:8000" in str(info.value)
+
+
+def test_resolve_scheme_finds_a_plain_http_server() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from custom_eval.model import resolve_scheme
+
+    class Models(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"data": [{"id": "m"}]}).encode()
+            self.send_response(200 if self.path == "/v1/models" else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Models)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        assert resolve_scheme(f"127.0.0.1:{port}") == f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 async def test_requests_carry_no_authorization() -> None:
     import httpx2
 

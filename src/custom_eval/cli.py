@@ -8,6 +8,7 @@ from custom_eval._score_pool import configure_score_workers
 from custom_eval.benchmarks import BENCHMARKS, BuildContext
 from custom_eval.config import (
     ConfigError,
+    JudgeConfig,
     RunConfig,
     exp_name,
     load_config,
@@ -27,6 +28,7 @@ from custom_eval.model import (
     api_base,
     connect_model,
     resolve_model_id,
+    resolve_scheme,
 )
 from custom_eval.results import (
     create_run_dir,
@@ -135,10 +137,17 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
             highlight=False,
         )
 
-    url = config["url"]
+    config = config.copy()
+    # a URL without http:// or https:// gets the scheme its server answers on;
+    # the full URLs are what the run records (and what a resume compares)
+    url = resolve_scheme(config["url"])
+    config["url"] = url
+    if "judge" in config:
+        judge_config: JudgeConfig = config["judge"].copy()
+        judge_config["url"] = resolve_scheme(judge_config["url"])
+        config["judge"] = judge_config
     model_id = resolve_model_id(url, config["model"] if "model" in config else None)
     # the served model is part of the run, also when the config names none
-    config = config.copy()
     config["model"] = model_id
     sampling = config["sampling"] if "sampling" in config else {}
     if resume_dir is not None:
