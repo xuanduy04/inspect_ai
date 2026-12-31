@@ -38,7 +38,7 @@ _CTX = BuildContext(Path("/data"), None)
 def _config(**overrides: object) -> dict[str, object]:
     config: dict[str, object] = {
         "url": "https://h:8000/v1",
-        "default_system_prompt": "Put the answer in <answer></answer>.",
+        "benchmark_system_prompts": {"default": "Put the answer in <answer></answer>."},
         "data_dir": "/data",
         "output_dir": "/out",
         "max_generation_workers": 8,
@@ -239,12 +239,21 @@ def test_lcb_prompt_has_no_delimiter_instruction() -> None:
     assert "class Solution: pass" in lcb_prompt("Q", "class Solution: pass")
 
 
-def test_validate_config_ok_and_repeats_default() -> None:
-    config = validate_config(_config())
-    assert repeats(config) == 1
-    assert repeats(validate_config(_config(repeats=4))) == 4
-    config = validate_config(_config(default_system_prompt=None))
-    assert config["default_system_prompt"] is None
+def test_repeats_per_benchmark() -> None:
+    names = ["aime24", "aime26", "math500"]
+    # without `repeats`, every benchmark gets 1
+    config = validate_config(_config(benchmarks=names))
+    assert [repeats(config, b) for b in names] == [1, 1, 1]
+    # a benchmark's own count, else `default`
+    config = validate_config(
+        _config(benchmarks=names, repeats={"default": 8, "aime26": 32})
+    )
+    assert [repeats(config, b) for b in names] == [8, 32, 8]
+    # without `default`, a benchmark not listed gets 1
+    config = validate_config(_config(benchmarks=names, repeats={"aime26": 32}))
+    assert [repeats(config, b) for b in names] == [1, 32, 1]
+    config = validate_config(_config(benchmarks=names, repeats={}))
+    assert [repeats(config, b) for b in names] == [1, 1, 1]
 
 
 def test_system_prompt_per_benchmark() -> None:
@@ -252,6 +261,7 @@ def test_system_prompt_per_benchmark() -> None:
         _config(
             benchmarks=["aime24", "ifeval", "ifbench"],
             benchmark_system_prompts={
+                "default": "Put the answer in <answer></answer>.",
                 "ifeval": "Follow the instructions.",
                 "ifbench": None,
             },
@@ -260,9 +270,18 @@ def test_system_prompt_per_benchmark() -> None:
     assert system_prompt(config, "aime24") == "Put the answer in <answer></answer>."
     assert system_prompt(config, "ifeval") == "Follow the instructions."
     assert system_prompt(config, "ifbench") is None
-    # without the key, every benchmark gets the default
+    # with only `default`, every benchmark gets it
     config = validate_config(_config(benchmarks=["aime24", "ifeval"]))
     assert system_prompt(config, "ifeval") == "Put the answer in <answer></answer>."
+    # a null default sends no system message
+    config = validate_config(
+        _config(
+            benchmarks=["aime24", "ifeval"],
+            benchmark_system_prompts={"default": None, "ifeval": "Follow."},
+        )
+    )
+    assert system_prompt(config, "aime24") is None
+    assert system_prompt(config, "ifeval") == "Follow."
 
 
 def test_example_configs() -> None:
@@ -287,9 +306,10 @@ def test_example_configs() -> None:
     config = load_config(examples / "config.yaml", {})
     assert "answer" not in config
     # the default is the instruction-following prompt
-    assert config["default_system_prompt"] == base
+    assert config["benchmark_system_prompts"]["default"] == base
     math_names = [b.name for b in math_tasks.BENCHMARKS]
     code_names = [b.name for b in code_tasks.BENCHMARKS]
+    assert {"minerva_math", "olympiadbench"} <= set(config["benchmarks"])
     for benchmark in config["benchmarks"]:
         prompt = system_prompt(config, benchmark)
         if benchmark in math_names:
@@ -299,6 +319,11 @@ def test_example_configs() -> None:
         else:
             assert benchmark in ("ifeval", "ifbench")
             assert prompt == base, benchmark
+    # 8 repeats, 32 for AIME 2024-2026
+    assert {b: repeats(config, b) for b in config["benchmarks"]} == {
+        b: 32 if b in ("aime24", "aime25", "aime26") else 8
+        for b in config["benchmarks"]
+    }
 
 
 @pytest.mark.parametrize(
@@ -306,15 +331,26 @@ def test_example_configs() -> None:
     [
         {"unknown": 1},
         {"system_prompt": "the key's old name"},
+        {"default_system_prompt": "now benchmark_system_prompts.default"},
         {"benchmark_system_prompts": ["aime24"]},
-        {"benchmark_system_prompts": {"ifeval": "not in benchmarks"}},
-        {"benchmark_system_prompts": {"aime24": 1}},
+        {"benchmark_system_prompts": None},
+        {"benchmark_system_prompts": {"aime24": "no default"}},
+        {"benchmark_system_prompts": {"default": "d", "ifeval": "not in benchmarks"}},
+        {"benchmark_system_prompts": {"default": "d", "aime24": 1}},
+        {"benchmark_system_prompts": {"default": 1}},
         {"max_generation_workers": 0},
         {"max_generation_workers": True},
         {"max_score_workers": 0},
         {"max_score_workers": True},
         {"max_connections": 8},
-        {"repeats": 0},
+        {"repeats": 4},  # a count per benchmark, in a map
+        {"repeats": None},
+        {"repeats": {"default": 0}},
+        {"repeats": {"aime24": 0}},
+        {"repeats": {"default": True}},
+        {"repeats": {"default": 2.0}},
+        {"repeats": {"default": "8"}},
+        {"repeats": {"default": 2, "ifeval": 2}},  # not in benchmarks
         {"benchmarks": []},
         {"benchmarks": ["a", "a"]},
         {"sampling": {"n": 4}},
@@ -339,7 +375,7 @@ def test_validate_config_accepts_deprecated_answer(answer: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["default_system_prompt", "max_generation_workers", "max_score_workers"]
+    "key", ["benchmark_system_prompts", "max_generation_workers", "max_score_workers"]
 )
 def test_validate_config_missing_key(key: str) -> None:
     config = _config()
@@ -446,12 +482,28 @@ def test_check_resume(tmp_path: Path) -> None:
     # the deprecated `answer` is ignored, so it may change
     check_resume(validate_config(_config(model="m", answer=["<a>", "</a>"])), tmp_path)
     for changed in (
-        {"default_system_prompt": "other"},
-        {"benchmark_system_prompts": {"aime24": "other"}},
-        {"repeats": 2},
+        {"benchmark_system_prompts": {"default": "other"}},
+        {
+            "benchmark_system_prompts": {
+                "default": "Put the answer in <answer></answer>.",
+                "aime24": "other",
+            }
+        },
+        {"repeats": {"default": 2}},
     ):
         with pytest.raises(ConfigError):
             check_resume(validate_config(_config(model="m", **changed)), tmp_path)
+    # one benchmark's repeats changed
+    counted = tmp_path / "counted"
+    counted.mkdir()
+    config = validate_config(_config(model="m", repeats={"default": 2, "aime24": 4}))
+    save_config(config, counted / "config.yaml")
+    check_resume(config, counted)
+    with pytest.raises(ConfigError, match=r"changed: repeats\)"):
+        check_resume(
+            validate_config(_config(model="m", repeats={"default": 2, "aime24": 8})),
+            counted,
+        )
     # the server now serves another model
     with pytest.raises(ConfigError, match=r"changed: model \(m -> other\)"):
         check_resume(validate_config(_config(model="other")), tmp_path)
@@ -535,12 +587,14 @@ def test_save_config_round_trip(tmp_path: Path) -> None:
     config = validate_config(
         _config(
             model="Qwen/Qwen3-8B",
-            default_system_prompt="You are helpful.\nAnswer in <answer></answer>.",
-            benchmark_system_prompts=dict(zip(names, prompts, strict=True)),
+            benchmark_system_prompts={
+                "default": "You are helpful.\nAnswer in <answer></answer>.",
+                **dict(zip(names, prompts, strict=True)),
+            },
             benchmarks=names,
             answer=["\\boxed{", "}"],
             exp_name=None,
-            repeats=3,
+            repeats={"default": 3, "b0": 32},
             sampling={
                 "temperature": 0.6,
                 "top_k": 0,
@@ -560,8 +614,13 @@ def test_save_config_round_trip(tmp_path: Path) -> None:
     assert load_config(path, {}) == config
     text = path.read_text(encoding="utf-8")
     # keys in `RunConfig` order, multi-line strings as block literals
-    assert list(yaml.safe_load(text))[:3] == ["url", "model", "default_system_prompt"]
-    assert "default_system_prompt: |-\n  You are helpful.\n" in text
+    assert list(yaml.safe_load(text))[:3] == [
+        "url",
+        "model",
+        "benchmark_system_prompts",
+    ]
+    assert "benchmark_system_prompts:\n  default: |-\n    You are helpful.\n" in text
+    assert "repeats:\n  default: 3\n  b0: 32\n" in text
 
 
 def test_output_order_is_repeat_major_in_dataset_order() -> None:
@@ -1417,6 +1476,115 @@ def test_judged_benchmark_requires_judge(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
+def test_run_gives_each_benchmark_its_own_repeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from rich.console import Console
+
+    from custom_eval import cli
+    from custom_eval.model import generate_config
+    from inspect_ai.log import read_eval_log
+    from inspect_ai.model import ChatMessage, GenerateConfig, Model, ModelOutput
+    from inspect_ai.model import get_model as inspect_get_model
+
+    # aime24 golds 1, 2 and aime25 golds 1, 1, 3; the model always answers 1
+    for repo, golds in (
+        ("HuggingFaceH4/aime_2024", ["1", "2"]),
+        ("yentinglin/aime_2025", ["1", "1", "3"]),
+    ):
+        path = tmp_path / "data" / repo / "data" / "train.parquet"
+        path.parent.mkdir(parents=True)
+        ids = [f"{repo}/{i}" for i in range(len(golds))]
+        pq.write_table(pa.table({"id": ids, "problem": ids, "answer": golds}), path)
+    requests: list[tuple[str, int | None]] = []
+
+    def respond(
+        messages: list[ChatMessage],
+        tools: object,
+        tool_choice: object,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        requests.append((messages[0].text, config.seed))
+        return ModelOutput.from_content("m", "So \\boxed{1}")
+
+    connected: list[int | None] = []
+
+    def connect_model(
+        url: str, model_id: str, sampling: dict[str, Any], workers: int | None
+    ) -> Model:
+        connected.append(workers)
+        return inspect_get_model(
+            "mockllm/model",
+            config=generate_config(sampling, workers),
+            memoize=False,
+            custom_outputs=respond,
+        )
+
+    eval_set_options: list[dict[str, Any]] = []
+    real_eval_set = cli.eval_set
+
+    def eval_set(tasks: Any, **options: Any) -> Any:
+        eval_set_options.append(options)
+        return real_eval_set(tasks, **options)
+
+    monkeypatch.setattr(cli, "resolve_model_id", lambda url, model: "m")
+    monkeypatch.setattr(cli, "connect_model", connect_model)
+    monkeypatch.setattr(cli, "eval_set", eval_set)
+    config = validate_config(
+        _config(
+            benchmarks=["aime24", "aime25"],
+            benchmark_system_prompts={"default": "D", "aime24": "A"},
+            repeats={"default": 2, "aime24": 4},
+            sampling={"seed": 10},
+            data_dir=str(tmp_path / "data"),
+            output_dir=str(tmp_path / "out"),
+            max_generation_workers=100,
+        )
+    )
+    assert cli.run(config, None, Console(record=True, width=200)) == 0
+    # the cap counts problems x repeats per benchmark: 2 x 4 + 3 x 2
+    assert connected == [14]
+    # each task carries its repeats as epochs; max_samples is the largest task
+    assert "epochs" not in eval_set_options[0]
+    assert eval_set_options[0]["max_samples"] == 8
+    # repeat k sends seed + k - 1, with the benchmark's own system prompt
+    assert sorted(requests) == sorted(
+        [("A", seed) for seed in (10, 11, 12, 13) for _ in range(2)]
+        + [("D", seed) for seed in (10, 11) for _ in range(3)]
+    )
+    (run_dir,) = (tmp_path / "out").iterdir()
+    aime24, aime25 = [
+        json.loads(line)
+        for line in (run_dir / "results_metadata.jsonl").read_text().splitlines()
+    ]
+    # the score is avg@k: the mean over every problem and repeat
+    assert (aime24["repeats"], aime24["n_samples"]) == (4, 8)
+    assert aime24["metrics"]["strict"] == {
+        "mean": 0.5,
+        "stderr": pytest.approx(0.5),
+        "pass@4": 0.5,
+        "per_repeat": [0.5] * 4,
+    }
+    assert (aime25["repeats"], aime25["n_samples"]) == (2, 6)
+    assert aime25["metrics"]["strict"]["mean"] == pytest.approx(2 / 3)
+    assert aime25["metrics"]["strict"]["per_repeat"] == pytest.approx([2 / 3] * 2)
+    for result, n, problems in ((aime24, 4, 2), (aime25, 2, 3)):
+        log = read_eval_log(result["log"], header_only=True)
+        assert log.eval.config.epochs == n
+        raw = (run_dir / "output_raw" / f"{result['benchmark']}.jsonl").read_text()
+        # repeat 1 of every problem, then repeat 2, ...
+        assert [json.loads(line)["repeat"] for line in raw.splitlines()] == [
+            r for r in range(1, n + 1) for _ in range(problems)
+        ]
+    # a resume finds both benchmarks finished: nothing is sent again
+    assert cli.run(config, run_dir, Console(record=True, width=200)) == 0
+    assert len(requests) == 14
+
+
 def test_benchmark_result_winrate_has_no_pass_at_k_or_format_rate() -> None:
     from custom_eval.benchmarks import BENCHMARKS
     from custom_eval.results import benchmark_result
@@ -1539,6 +1707,48 @@ def test_print_table_one_table_per_kind() -> None:
         "error",
         *["-"] * 7,
     ]
+
+
+def test_accuracy_table_pass_at_k_with_per_benchmark_repeats() -> None:
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import print_table
+
+    def result(name: str, repeats: int, pass_at_k: float | None) -> dict[str, object]:
+        strict: dict[str, float] = {"mean": 0.5, "stderr": 0.1}
+        if pass_at_k is not None:
+            strict[f"pass@{repeats}"] = pass_at_k
+        return {
+            "benchmark": name,
+            "status": "success",
+            "repeats": repeats,
+            "n_problems": 30,
+            "format_rate": 1.0,
+            "truncation_rate": 0.0,
+            "metrics": {"strict": strict, "lenient": {"mean": 0.6, "stderr": 0.1}},
+        }
+
+    console = Console(record=True, width=200)
+    results = [result("aime24", 32, 0.9), result("math500", 8, 0.8)]
+    print_table([*results, result("aime25", 1, None)], BENCHMARKS, console)
+    lines = console.export_text().splitlines()
+    header = next(line for line in lines if "Benchmark" in line)
+    assert [cell.strip() for cell in header.split("┃") if cell.strip()][5] == (
+        "pass@k (strict)"
+    )
+
+    def cells(name: str) -> list[str]:
+        line = next(line for line in lines if f" {name} " in line)
+        return [cell.strip() for cell in line.split("│")[1:-1]]
+
+    # each row's pass@k is at its own k, its Repeats
+    assert [cells(b)[5] for b in ("aime24", "math500", "aime25")] == [
+        "90.00",
+        "80.00",
+        "-",
+    ]
+    assert [cells(b)[-1] for b in ("aime24", "math500", "aime25")] == ["32", "8", "1"]
 
 
 # --- AlpacaEval 2 and Arena-Hard v0.1 ---------------------------------------
@@ -2628,7 +2838,7 @@ def test_vmlu_results_files_and_table(tmp_path: Path) -> None:
         line = next(line for line in lines if f" {name} " in line)
         return [cell.strip() for cell in line.split("│")[1:-1]]
 
-    # Benchmark, Metric, Score, Strict, Lenient, pass@2 (strict), Format,
+    # Benchmark, Metric, Score, Strict, Lenient, pass@k (strict), Format,
     # Truncated, Problems, Repeats
     assert cells("vmlu") == [
         "vmlu",

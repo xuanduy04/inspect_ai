@@ -38,9 +38,14 @@ User decisions:
 - Run folders (2026-11-25): `<output_dir>/<exp_name>-<model>-<YYYYMMDD-HH_MM_SS>`
   (local time; the user has no daylight saving), `output_raw/<benchmark>.jsonl`,
   resume with `--resume <run folder>`.
-- System prompts (2026-11-28): `default_system_prompt`, and
-  `benchmark_system_prompts` keyed by names in `benchmarks` (other keys
-  refused); one example config, `config.yaml`.
+- System prompts (2026-11-28, 2026-12-31): `benchmark_system_prompts`, keyed
+  by `default` (required; it replaced `default_system_prompt`) and names in
+  `benchmarks` (other keys refused); one example config, `config.yaml`.
+- Repeats (2026-12-31): `repeats` maps `default` and names in `benchmarks` to
+  generations per problem; a benchmark not listed gets `default`, else 1 (as
+  without `repeats`). The user cares about avg@k (the Score: the mean over
+  every problem and repeat), not pass@k, whose column header is therefore
+  just `pass@k (strict)` (k = the row's Repeats).
 - CLI (2026-11-28): the URL as an argument or `-u`/`--url` (both: usage error,
   exit 2), `-m`/`--model`. A run folder's `config.yaml` holds the config the
   run used, with the overrides and the served model id; resume checks against
@@ -60,8 +65,10 @@ Chosen (**unreviewed**):
 - Run folder names: the model id lowercased, runs of other than `a-z0-9`
   turned into `-`; a name taken in the same second waits for the next. Raw
   lines are repeat-major in dataset order.
-- A `benchmark_system_prompts` value may be `null`; both prompt keys must be
-  unchanged to resume. Each task carries its own solver (`task_with`).
+- A `benchmark_system_prompts` value may be `null`; it and `repeats` must be
+  unchanged, as written, to resume. `repeats` takes only a map (a plain
+  number is refused), with the prompts' key rule. Each task carries its own
+  solver and epochs (`task_with`; `eval_set` gets no `epochs`).
 - Overrides apply before validation (a file may omit `url` when one is
   given); `config.yaml` is written in `RunConfig` order without comments and
   is not rewritten by a resume.
@@ -77,6 +84,10 @@ exactly [system, user] with the system prompt verbatim, the seeds and
 sampling keys as given, no Authorization header; every metric equals a
 recomputation from `output_raw/`; `kill -9` then `--resume` sends only the
 missing requests; a changed resume key is refused (exit 2) before any request.
+Re-verified 2026-12-31 with per-benchmark repeats (default 2, aime24 5, aime26
+3): each benchmark sent problems x its repeats; avg@k, per-repeat and pass@k
+equal a recomputation; killed with 13 of aime24's 15 samples logged, the
+resume sent exactly the 16 unlogged ones.
 
 ## Math
 

@@ -36,13 +36,11 @@ class RunConfig(TypedDict):
         model: Served model id to evaluate. If absent, the server must serve
             exactly one model. `--model` replaces it. The `config.yaml` saved
             in a run folder always holds the served model id.
-        default_system_prompt: System prompt inserted verbatim as the first
-            message of every sample of every benchmark not in
-            `benchmark_system_prompts`. `null` sends no system message.
-        benchmark_system_prompts: System prompts of specific benchmarks, keyed
-            by their names in `benchmarks`. Each replaces
-            `default_system_prompt` for that benchmark; `null` sends no system
-            message.
+        benchmark_system_prompts: System prompts, each inserted verbatim as the
+            first message of every sample of its benchmarks. `default`
+            (required) is the prompt of every benchmark not listed; every other
+            key is a name in `benchmarks`, whose prompt replaces `default` for
+            that benchmark. `null` sends no system message.
         answer: Deprecated and ignored. Answers are no longer read between
             configurable markers: math reads the last `\boxed{}`, code the last
             fenced block, and IFEval / IFBench the whole final output.
@@ -62,7 +60,10 @@ class RunConfig(TypedDict):
             never holds a generation worker.
         benchmarks: Benchmarks to run
             (see `custom_eval.benchmarks.BENCHMARKS`).
-        repeats: Generations per problem (default 1).
+        repeats: Generations per problem. `default` is the count of every
+            benchmark not listed (1 without it); every other key is a name in
+            `benchmarks`, whose count replaces `default` for that benchmark.
+            Without `repeats`, every benchmark gets 1.
         sampling: Request parameters. Absent keys are not sent, so the server's
             defaults apply.
         judge: LLM judge; required when a benchmark that needs one is listed.
@@ -70,8 +71,7 @@ class RunConfig(TypedDict):
 
     url: str
     model: NotRequired[str]
-    default_system_prompt: str | None
-    benchmark_system_prompts: NotRequired[dict[str, str | None]]
+    benchmark_system_prompts: dict[str, str | None]
     answer: NotRequired[Any]
     data_dir: str
     output_dir: str
@@ -79,9 +79,14 @@ class RunConfig(TypedDict):
     max_generation_workers: int
     max_score_workers: int
     benchmarks: list[str]
-    repeats: NotRequired[int]
+    repeats: NotRequired[dict[str, int]]
     sampling: NotRequired[dict[str, Any]]
     judge: NotRequired[JudgeConfig]
+
+
+DEFAULT_KEY = "default"
+"""Key of `benchmark_system_prompts` and `repeats` holding the value of every
+benchmark the map does not list."""
 
 
 class ConfigError(ValueError):
@@ -138,7 +143,7 @@ def validate_config(data: Any) -> RunConfig:
         data,
         required={
             "url": (str,),
-            "default_system_prompt": (str, type(None)),
+            "benchmark_system_prompts": (dict,),
             "data_dir": (str,),
             "output_dir": (str,),
             "max_generation_workers": (int,),
@@ -147,10 +152,9 @@ def validate_config(data: Any) -> RunConfig:
         },
         optional={
             "model": (str,),
-            "benchmark_system_prompts": (dict,),
             "answer": (object,),
             "exp_name": (str, type(None)),
-            "repeats": (int,),
+            "repeats": (dict,),
             "sampling": (dict,),
             "judge": (dict,),
         },
@@ -159,25 +163,39 @@ def validate_config(data: Any) -> RunConfig:
         raise ConfigError("config.max_generation_workers: must be >= 1")
     if data["max_score_workers"] < 1:
         raise ConfigError("config.max_score_workers: must be >= 1")
-    if "repeats" in data and data["repeats"] < 1:
-        raise ConfigError("config.repeats: must be >= 1")
     if not data["benchmarks"] or not all(
         isinstance(b, str) for b in data["benchmarks"]
     ):
         raise ConfigError("config.benchmarks: expected a non-empty list of names")
     if len(set(data["benchmarks"])) != len(data["benchmarks"]):
         raise ConfigError("config.benchmarks: duplicate benchmark names")
-    if "benchmark_system_prompts" in data:
-        for name, prompt in data["benchmark_system_prompts"].items():
-            if name not in data["benchmarks"]:
+    prompts = data["benchmark_system_prompts"]
+    if DEFAULT_KEY not in prompts:
+        raise ConfigError(
+            f"config.benchmark_system_prompts: missing required key {DEFAULT_KEY!r}"
+        )
+    for name, prompt in prompts.items():
+        if name != DEFAULT_KEY and name not in data["benchmarks"]:
+            raise ConfigError(
+                f"config.benchmark_system_prompts: {name!r} is neither "
+                f"{DEFAULT_KEY!r} nor in config.benchmarks"
+            )
+        if not isinstance(prompt, str | None):
+            raise ConfigError(
+                f"config.benchmark_system_prompts.{name}: expected a string "
+                f"or null, got {prompt!r}"
+            )
+    if "repeats" in data:
+        for name, count in data["repeats"].items():
+            if name != DEFAULT_KEY and name not in data["benchmarks"]:
                 raise ConfigError(
-                    f"config.benchmark_system_prompts: {name!r} is not in "
+                    f"config.repeats: {name!r} is neither {DEFAULT_KEY!r} nor in "
                     "config.benchmarks"
                 )
-            if not isinstance(prompt, str | None):
+            # bool is an int subclass; never accept it as a count
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
                 raise ConfigError(
-                    f"config.benchmark_system_prompts.{name}: expected a string "
-                    f"or null, got {prompt!r}"
+                    f"config.repeats.{name}: expected an integer >= 1, got {count!r}"
                 )
     if "sampling" in data:
         _check_sampling("config", data["sampling"])
@@ -259,18 +277,29 @@ def system_prompt(config: RunConfig, benchmark: str) -> str | None:
 
     Returns:
         The benchmark's `benchmark_system_prompts` entry if it has one, else
-        `default_system_prompt` (None sends no system message).
+        the `default` entry (None sends no system message).
     """
-    if "benchmark_system_prompts" in config:
-        prompts = config["benchmark_system_prompts"]
-        if benchmark in prompts:
-            return prompts[benchmark]
-    return config["default_system_prompt"]
+    prompts = config["benchmark_system_prompts"]
+    return prompts[benchmark] if benchmark in prompts else prompts[DEFAULT_KEY]
 
 
-def repeats(config: RunConfig) -> int:
-    """Generations per problem: `repeats` if set, else 1."""
-    return config["repeats"] if "repeats" in config else 1
+def repeats(config: RunConfig, benchmark: str) -> int:
+    """Generations per problem of one benchmark of the run.
+
+    Args:
+        config: The run config.
+        benchmark: Benchmark name, as listed in `benchmarks`.
+
+    Returns:
+        The benchmark's `repeats` entry if it has one, else the `default`
+        entry, else 1 (also when the config has no `repeats`).
+    """
+    if "repeats" not in config:
+        return 1
+    counts = config["repeats"]
+    if benchmark in counts:
+        return counts[benchmark]
+    return counts[DEFAULT_KEY] if DEFAULT_KEY in counts else 1
 
 
 def exp_name(config: RunConfig) -> str:

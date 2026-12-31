@@ -20,9 +20,9 @@ every run also writes full Inspect logs.
 
    ```yaml
    url: https://gpu-node-07:8000/v1
-   default_system_prompt: |
-     Think step by step.
-   benchmark_system_prompts:  # optional: these benchmarks get their own prompt
+   benchmark_system_prompts:
+     default: |               # every benchmark not listed below
+       Think step by step.
      math500: &math |         # &math names this prompt, *math reuses it
        Think step by step. Put your final answer in \boxed{}.
      aime25: *math
@@ -34,7 +34,9 @@ every run also writes full Inspect logs.
    max_generation_workers: 256
    max_score_workers: 64
    benchmarks: [math500, aime25, humaneval, ifeval]
-   repeats: 4
+   repeats:
+     default: 4               # every benchmark not listed below
+     aime25: 16
    sampling: {temperature: 0.6, top_p: 0.95, max_tokens: 32768, seed: 0}
    ```
 
@@ -152,8 +154,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 |---|---|---|
 | `url` | yes (or on the command line) | vLLM server URL, with or without `/v1`. |
 | `model` | no | Served model id; without it, the server must serve exactly one model. |
-| `default_system_prompt` | yes | System message of every benchmark not in `benchmark_system_prompts`; `null` for none. |
-| `benchmark_system_prompts` | no | `benchmark: prompt` for benchmarks listed in `benchmarks`; `null` for none. YAML anchors reuse one prompt. |
+| `benchmark_system_prompts` | yes | System messages: `default` (required) for every benchmark not listed, `benchmark: prompt` for benchmarks in `benchmarks`; `null` for none. YAML anchors reuse one prompt. |
 | `answer` | no | Deprecated and ignored (warning). |
 | `data_dir` | yes | Dataset root. |
 | `output_dir` | yes | Parent folder of the run folders. |
@@ -161,7 +162,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `max_generation_workers` | yes | Maximum concurrent requests (capped at the run's samples; the HTTP pool is raised to match). Keep `ulimit -n` well above it. |
 | `max_score_workers` | yes | Maximum concurrent scoring jobs (math and IF checks in worker processes, code tests). |
 | `benchmarks` | yes | Names from [Benchmarks](#benchmarks). |
-| `repeats` | no (1) | Generations per problem. |
+| `repeats` | no (1) | Generations per problem: `default` for every benchmark not listed (1 without it), `benchmark: n` for benchmarks in `benchmarks`. |
 | `sampling` | no | Request parameters; absent keys are not sent. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` are standard; others (`top_k`, `chat_template_kwargs`, ...) go in the request body as is. |
 | `judge` | for judged benchmarks | `url`, `model`, `sampling` of the judge (see [LLM judge](#llm-judge)). |
 

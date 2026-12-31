@@ -51,7 +51,6 @@ RETRY_ATTEMPTS = 3
 
 RESUME_KEYS = (
     "model",
-    "default_system_prompt",
     "benchmark_system_prompts",
     "benchmarks",
     "repeats",
@@ -160,23 +159,26 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     judge = config["judge"] if "judge" in config else None
     ctx = BuildContext(data_dir=data_dir, judge=judge)
     configure_score_workers(config["max_score_workers"])
-    n_repeats = repeats(config)
+    n_repeats = [repeats(config, b.name) for b in benchmarks]
     seed = sampling["seed"] if "seed" in sampling else None
-    # each benchmark gets its own system prompt (see `system_prompt`)
+    # each benchmark gets its own system prompt and repeats (see
+    # `system_prompt` and `repeats`); a task's repeats are its epochs
     tasks = [
         task_with(
             b.build(ctx),
             solver=system_prompt_generate(system_prompt(config, b.name), seed),
+            epochs=n,
         )
-        for b in benchmarks
+        for b, n in zip(benchmarks, n_repeats, strict=True)
+    ]
+    # samples of each task: its problems x its repeats
+    n_samples = [
+        len(task.dataset) * n for task, n in zip(tasks, n_repeats, strict=True)
     ]
 
     # at most every sample of every benchmark is in flight at once (max_samples
     # below), so the cap is at most the run's number of samples
-    generation_workers = min(
-        config["max_generation_workers"],
-        sum(len(task.dataset) for task in tasks) * n_repeats,
-    )
+    generation_workers = min(config["max_generation_workers"], sum(n_samples))
     model = connect_model(url, model_id, sampling, generation_workers)
     if judge is not None:
         # connect now so a bad judge URL fails before generation starts
@@ -213,18 +215,18 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     # are, failed or interrupted ones resume (completed samples are reused,
     # only the rest are generated and scored).
     # Generation and scoring are separate pools: every sample may be active at
-    # once (max_samples), so a sample being scored never holds back another's
-    # generation. Requests are capped by generation_workers (the model's
-    # max_connections, and separately the judge's); CPU scoring by
-    # max_score_workers (score slots, and max_subprocesses so Inspect's own
-    # subprocess cap is not lower).
+    # once (max_samples, per task: the largest task's samples), so a sample
+    # being scored never holds back another's generation. Requests are capped
+    # by generation_workers (the model's max_connections, and separately the
+    # judge's); CPU scoring by max_score_workers (score slots, and
+    # max_subprocesses so Inspect's own subprocess cap is not lower). No
+    # epochs here: each task carries its own.
     _, headers = eval_set(
         tasks,
         log_dir=str(log_dir),
         model=model,
-        epochs=n_repeats,
         max_tasks=len(tasks),
-        max_samples=max(len(task.dataset) for task in tasks) * n_repeats,
+        max_samples=max(n_samples),
         max_subprocesses=config["max_score_workers"],
         retry_on_error=RETRY_ON_ERROR,
         retry_attempts=RETRY_ATTEMPTS,
@@ -237,7 +239,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
         open(metadata_path, "w", encoding="utf-8") as fm,
     ):
         by_task = {log.eval.task: log for log in headers}
-        for benchmark, task in zip(benchmarks, tasks, strict=True):
+        for benchmark, task, n in zip(benchmarks, tasks, n_repeats, strict=True):
             log = read_eval_log(by_task[benchmark.name].location)
             sample_ids = [sample.id for sample in task.dataset]
             with open(raw_dir / f"{benchmark.name}.jsonl", "w", encoding="utf-8") as fw:
@@ -248,7 +250,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
                         sample_ids,
                         model_id,
                         url,
-                        n_repeats,
+                        n,
                         ctx,
                         fr,
                         fm,

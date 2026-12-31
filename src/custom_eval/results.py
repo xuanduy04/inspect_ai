@@ -338,10 +338,12 @@ def _accuracy_table(
 ) -> Table:
     """Accuracy benchmarks: score, strict, lenient, pass@k, format, truncation.
 
-    A benchmark whose headline is its lenient score (`vmlu_dev`) has no strict
-    score, so its strict and pass@k (strict) columns show `-`. A benchmark that
-    is not scored locally (no headline, `vmlu`) shows `-` in every result
-    column; only its problems and repeats are shown.
+    The pass@k (strict) column is shown when a benchmark has several repeats;
+    k is each row's own repeats (its Repeats column), so a benchmark with one
+    repeat shows `-`. A benchmark whose headline is its lenient score
+    (`vmlu_dev`) has no strict score, so its strict and pass@k (strict) columns
+    show `-`. A benchmark that is not scored locally (no headline, `vmlu`)
+    shows `-` in every result column; only its problems and repeats are shown.
     """
     repeats = max(
         (r["repeats"] for r in results if r["status"] == "success"), default=1
@@ -350,7 +352,7 @@ def _accuracy_table(
     for column in ("Benchmark", "Metric", "Score", "Strict", "Lenient"):
         table.add_column(column)
     if repeats > 1:
-        table.add_column(f"pass@{repeats} (strict)")
+        table.add_column("pass@k (strict)")
     for column in ("Format", "Truncated", "Problems", "Repeats"):
         table.add_column(column, justify="right")
     for result in results:

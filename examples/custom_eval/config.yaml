@@ -8,22 +8,24 @@ url: https://gpu-node-07:8000/v1
 # `-m`/`--model` on the command line replaces it.
 # model: Qwen/Qwen3-8B
 
-# Inserted verbatim as the system message of every sample of every benchmark not listed in
-# benchmark_system_prompts. `null` sends no system message (the chat template's default then applies).
-# Here: the prompt for IFEval and IFBench (no answer-format instruction).
-default_system_prompt: |-
-  You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
-
-# Optional. Benchmarks that get their own system prompt instead (verbatim; `null` as above), keyed
-# by their names in `benchmarks`. Here math asks for the final answer in \boxed{} (what the strict
-# score reads) and code for the solution in a fenced code block (what the format rate counts).
+# Inserted verbatim as the system message of every sample. `default` (required) is the prompt of
+# every benchmark not listed here; the other keys are names in `benchmarks`, each with its own
+# prompt. `null` sends no system message (the chat template's default then applies).
+# Here the default is the prompt for IFEval and IFBench (no answer-format instruction); math asks
+# for the final answer in \boxed{} (what the strict score reads) and code for the solution in a
+# fenced code block (what the format rate counts).
 # `&math_prompt` names a prompt and `*math_prompt` reuses it (a YAML anchor and alias).
 benchmark_system_prompts:
+  default: |-
+    You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
   math500: &math_prompt |-
     You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
     The response must state the final answer exactly once, fully enclosed in \boxed{}, with nothing but the final answer inside it, e.g. "The answer to 1+1 is \boxed{2}".
   aime24: *math_prompt
   aime25: *math_prompt
+  aime26: *math_prompt
+  minerva_math: *math_prompt
+  olympiadbench: *math_prompt
   humaneval: &code_prompt |-
     You are a helpful assistant. The user will ask you a question and you the assistant will solve it. The assistant first thinks about the reasoning process internally and then provides the user with the answer.
     Put the complete solution code in the last code block of the response, fully enclosed between two ``` lines, with nothing but the code inside it.
@@ -55,10 +57,16 @@ max_generation_workers: 100000
 # together. Each is one CPU-bound process: size it to the CPU cores scoring may use.
 max_score_workers: 512
 
-benchmarks: [math500, aime24, aime25, humaneval, mbpp, lcb_v5, lcb_v6, ifeval, ifbench]
+benchmarks: [math500, aime24, aime25, aime26, minerva_math, olympiadbench, humaneval, mbpp, lcb_v5, lcb_v6, ifeval, ifbench]
 
-# Generations per problem (default 1). Reported: mean ± stderr, pass@k, per-repeat means.
-repeats: 1
+# Optional. Generations per problem: `default` for every benchmark not listed here (1 without it),
+# the other keys (names in `benchmarks`) their own; without `repeats`, every benchmark gets 1.
+# Reported: mean ± stderr, pass@k, per-repeat means (k = the benchmark's repeats).
+repeats:
+  default: 8
+  aime24: 32
+  aime25: 32
+  aime26: 32
 
 # Optional request parameters. Keys left out are not sent, so vLLM's defaults
 # (the checkpoint's generation_config.json) apply. With `seed`, repeat k uses seed + k - 1.
