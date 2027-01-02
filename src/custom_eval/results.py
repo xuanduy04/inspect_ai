@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from custom_eval.benchmarks import Benchmark, BuildContext
+from custom_eval.benchmarks.followbench_tasks import LEVELS as FOLLOWBENCH_LEVELS
 from custom_eval.benchmarks.if_tasks import CHECKS
 from custom_eval.stats import average, clustered_stderr, ratio_stderr
 from inspect_ai.log import EvalLog, EvalSample
@@ -321,16 +322,22 @@ def print_table(
 ) -> None:
     """Print the results tables (percentages, ± clustered stderr).
 
-    Accuracy benchmarks and win-rate benchmarks have different columns, so each
-    kind (`Benchmark.table`) gets its own table, printed only when the run has
-    benchmarks of that kind: the accuracy table first, then the win-rate table.
+    Accuracy, win-rate and FollowBench benchmarks have different columns, so
+    each kind (`Benchmark.table`) gets its own table, printed only when the run
+    has benchmarks of that kind: the accuracy table first, then the win-rate
+    table, then the FollowBench table.
     """
     accuracy = [r for r in results if benchmarks[r["benchmark"]].table == "accuracy"]
     winrate = [r for r in results if benchmarks[r["benchmark"]].table == "winrate"]
+    followbench = [
+        r for r in results if benchmarks[r["benchmark"]].table == "followbench"
+    ]
     if accuracy:
         console.print(_accuracy_table(accuracy, benchmarks))
     if winrate:
         console.print(_winrate_table(winrate, benchmarks))
+    if followbench:
+        console.print(_followbench_table(followbench, benchmarks))
 
 
 def _accuracy_table(
@@ -441,6 +448,60 @@ def _winrate_table(
             str(result["n_problems"]),
             str(result["repeats"]),
         )
+    return table
+
+
+def _followbench_table(
+    results: list[dict[str, Any]], benchmarks: dict[str, Benchmark]
+) -> Table:
+    """FollowBench benchmarks: the Score, then HSR and SSR by level and CSL.
+
+    As the paper's Table 2, with HSR and SSR as two rows of each benchmark:
+    Avg (the metric itself, the mean over levels, ± stderr), its value at each
+    level (mean only), then the Score's other columns on the first row. CSL
+    counts levels (0 to 5), not a percentage.
+    """
+    table = Table(title="FollowBench (%, mean ± stderr; CSL in levels)")
+    for column in ("Benchmark", "Score", "Metric", "Avg"):
+        table.add_column(column)
+    for level in FOLLOWBENCH_LEVELS:
+        table.add_column(f"L{level}", justify="right")
+    table.add_column("CSL")
+    for column in ("Truncated", "Problems", "Repeats"):
+        table.add_column(column, justify="right")
+    for result in results:
+        benchmark = benchmarks[result["benchmark"]]
+        if result["status"] != "success":
+            table.add_row(
+                benchmark.name,
+                f"[red]{result['status']}[/red]",
+                *["-"] * (len(FOLLOWBENCH_LEVELS) + 6),
+                end_section=True,
+            )
+            continue
+        metrics = result["metrics"]
+        csl = metrics["csl"]
+        for key in ("hsr", "ssr"):
+            levels = [metrics[f"{key}_l{level}"] for level in FOLLOWBENCH_LEVELS]
+            first = [
+                benchmark.name,
+                _pct(metrics[benchmark.headline]) if benchmark.headline else "-",
+            ]
+            last = [
+                f"{csl['mean']:.2f}"
+                + (f" ± {csl['stderr']:.2f}" if csl["stderr"] is not None else ""),
+                _rate(result["truncation_rate"]),
+                str(result["n_problems"]),
+                str(result["repeats"]),
+            ]
+            table.add_row(
+                *(first if key == "hsr" else ["", ""]),
+                key.upper(),
+                _pct(metrics[key]),
+                *(f"{100 * entry['mean']:.2f}" for entry in levels),
+                *(last if key == "hsr" else [""] * len(last)),
+                end_section=key == "ssr",
+            )
     return table
 
 

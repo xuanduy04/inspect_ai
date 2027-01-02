@@ -317,6 +317,51 @@ repeats): 1,000 policy requests as specified, 2,476 judge requests with only
 `temperature: 0` and no system message; metrics equal a recomputation from
 `output_raw/`.
 
+### followbench
+`YuxinJiang/FollowBench` `data_en/` (one file per category; the rows of
+GitHub's `data/`, whose `example` rows add an unused `answer`). 820
+instructions: levels 1-5 of 164 groups (content 25, situation 22, style 30,
+format 30, example 40, mixed 17); level 0 is only judge context. id =
+`<category>/<example_id>/<level>`. Code: `followbench_tasks.py`, rules in
+`_vendor/followbench/`.
+
+User decisions (2027-01-02): Score = mean of HSR and SSR; its own CLI table.
+
+From the official code (`llm_eval.py`, `gpt4_based_evaluation.py`,
+`rule_based_evaluation.py`): user message = `instruction`; rule checks for
+every `example` row, the 13 `rule_based_source` sources and format rows 22
+and 30 (350); the judge for the other 470: the evolution-path prompt as one
+user message, `temperature: 0`, `max_tokens: 1024`, the
+`paring_discriminative_generation` reading; a rule verdict counts for HSR and
+SSR. Overall numbers as the paper's Table 2: per category and level, then the
+mean over the 6 categories per level, then over the 5 levels; CSL averaged
+over categories.
+
+Chosen (**unreviewed**): English only (no `data_zh`); the name; the output
+stripped, the judge's final content read; a reply without a verdict
+(upstream: -1, to fix by hand) satisfies nothing and counts in
+`n_no_verdict`, a context-length error too; `ast.literal_eval` for upstream's
+`eval` (differs only on expressions such as slices); the table (HSR and SSR
+rows: Avg ± stderr, L1-L5, then CSL); per-category HSR/SSR (Figure 4) in
+`results_metadata.jsonl`; stderr of the stratified means (strata category x
+level, categories for CSL) over per-problem repeat means; `per_repeat` for
+score/hsr/ssr/csl; rule checks in score workers. Not followed:
+`aggregator.py` (levels weighted 1-5, `example` missed by its glob), which
+the README's steps do not use.
+
+Deviations: the run's judge (paper GPT-4, code gpt-4o-mini; a thinking judge
+spends `max_tokens` on reasoning too); the user's system prompt and sampling
+(official: no system message, temperature 0, 2,048 tokens).
+
+Verified 2027-01-02 against the official pipeline on two sets of synthetic
+outputs and judge replies: all 470 judge prompts byte-identical (same rows
+judged), all 350 rule verdicts equal, the 25 HSR/SSR values within the CSVs'
+0.01 rounding, CSL equal to the unrounded official counts; `parse_verdict`
+equals upstream on 111/115 replies (the rest: slices upstream `eval` runs).
+CLI on mock servers (2 repeats): 1,640 policy requests as specified, 940 judge
+requests with only `temperature: 0`, `max_tokens: 1024`, one user message;
+every metric equals a recomputation from `output_raw/`.
+
 ## Multiple choice (Vietnamese)
 
 ### vmlu, vmlu_dev, vmlu_valid

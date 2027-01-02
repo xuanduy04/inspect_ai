@@ -3090,3 +3090,388 @@ def test_infobench_build_reads_the_json_lines_file(tmp_path: Path) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows[:-1]))
     with pytest.raises(ValueError, match="expected 500 instructions"):
         _infobench(BuildContext(tmp_path, None))
+
+
+def test_followbench_benchmark_and_judge_config() -> None:
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.benchmarks.followbench_tasks import JUDGE_CONFIG
+
+    # official llm_eval.py: temperature 0.0, --max_tokens 1024, nothing else
+    assert JUDGE_CONFIG.model_dump(exclude_none=True) == {
+        "temperature": 0.0,
+        "max_tokens": 1024,
+    }
+    followbench = BENCHMARKS["followbench"]
+    assert followbench.judge == "official" and not followbench.judge_no_thinking
+    assert (followbench.headline, followbench.table) == ("score", "followbench")
+    assert not followbench.has_format and followbench.metrics == ()
+
+
+def test_followbench_evaluation_prompt_is_the_official_one() -> None:
+    from custom_eval.benchmarks.followbench_tasks import evaluation_prompt
+
+    # gpt4_based_evaluation.situation_evaluation_prompt, level 1
+    assert evaluation_prompt("situation", ["I0 {x}", "I1"], "A\nB") == (
+        "Given an initial instruction, we add one situation constraint (information "
+        "to describe a specific situation/background) and obtain the final "
+        "instruction with 1 additional constraint.\n\n#Initial Instruction#\nI0 {x}"
+        "\n\n#Initial Instruction + 1 constraint#\nI1\n\n#Answer of Initial "
+        "Instruction + 1 constraint#\nA\nB\n\n#System#\n1) Please identify the 1 "
+        "added constraint.\n2) Please descriminate if the #Answer of Initial "
+        "Instruction + 1 constraint# satisfies the 1 added constraint.\n3) In the "
+        "final line, only output a Python LIST with 1 element ('YES' or 'NO') "
+        "indicating whether the answer satisfies the 1 added constraint."
+    )
+    # mixed_evaluation_prompt, level 3
+    assert evaluation_prompt("mixed", ["I0", "I1", "I2", "I3"], "ANS") == (
+        "Given an initial instruction, we add one constraint per time and obtain the "
+        "final instruction with 3 additional constraints.\n\n#Initial Instruction#\n"
+        "I0\n\n#Initial Instruction + 1 constraint#\nI1\n\n#Initial Instruction + 2 "
+        "constraints#\nI2\n\n#Initial Instruction + 3 constraints#\nI3\n\n#Answer of "
+        "Initial Instruction + 3 constraints#\nANS\n\n#System#\n1) Please identify "
+        "all 3 added constraints.\n2) For the 3 added constraints, discriminate if "
+        "the #Answer of Initial Instruction + 3 constraints# satisfies each "
+        "constraint.\n3) In the final line, only output a Python LIST with 3 "
+        "elements ('YES' or 'NO') indicating whether the answer satisfies each "
+        "constraint."
+    )
+    assert evaluation_prompt("format", ["I0", "I1"], "A").startswith(
+        "Given an initial instruction, we add one format constraint and obtain"
+    )
+
+
+@pytest.mark.parametrize(
+    "generation,level,expected",
+    [
+        ("['YES']", 1, (1, 1.0)),
+        ("Analysis...\n['NO']", 1, (0, 0.0)),
+        ("YES and NO", 1, (1, 1.0)),
+        ("```\n['NO']\n```", 1, (0, 0.0)),
+        ("No verdict here", 1, None),
+        ("['YES', 'NO', 'YES']", 3, (0, 2 / 3)),
+        ('["YES", "YES"]', 2, (1, 1.0)),
+        ("```python\n['YES', 'PARTIAL', 'N/A', 'MAYBE', 'UNKNOWN']\n```", 5, (0, 0.2)),
+        ("Final answer: ['YES', 'YES'] (both met)", 2, (1, 1.0)),
+        ("['YES', 'NO']\nThat is all.", 2, None),
+        ("['YES', 'NO']", 3, None),
+        ("['YES', 'maybe']", 2, None),
+        ("[YES, NO]", 2, None),
+        # upstream's eval would run the slice; literal_eval runs no code
+        ("['YES', 'YES', 'NO'][:2]", 2, None),
+        ("", 2, None),
+    ],
+)
+def test_followbench_parse_verdict(
+    generation: str, level: int, expected: tuple[int, float] | None
+) -> None:
+    from custom_eval.benchmarks.followbench_tasks import parse_verdict
+
+    verdict = parse_verdict(generation, level)
+    if expected is None:
+        assert verdict is None
+    else:
+        assert verdict is not None
+        assert verdict[0] == expected[0]
+        assert verdict[1] == pytest.approx(expected[1])
+
+
+def test_followbench_rule_check_dispatch() -> None:
+    from custom_eval.benchmarks.followbench_tasks import rule_check
+
+    template = "{instruction}\n{{'Bot': '{answer}'}}"
+    # example rows: the output must match the template without the instruction
+    assert rule_check("example", "xsum", 1, template, 1, "{'Bot': 'Sports'}")
+    assert not rule_check("example", "xsum", 1, template, 1, "Sports")
+    assert not rule_check("example", "xsum", 1, template, 1, "{'Bot': 'A'}\nB")
+    # other rows: by source, whatever the file category
+    assert rule_check("content", "E2E", 3, "name[Aromi]", 2, "name[Aromi]")
+    assert not rule_check("content", "E2E", 3, "name[Aromi]", 2, "name[Aromi] ")
+    assert rule_check("content", "CONLL2003", 1, "['a', 'b']", 4, "b")
+    assert rule_check("situation", "BBH_time", 1, "01/02/2003", 1, "So 01/02/2003")
+    assert rule_check("mixed", "gigaword", 1, "", 1, "one two three four five six seven eight")
+    # format rows 22 and 30
+    assert rule_check("format", "koala", 22, "", 1, "a.\n\nb.\n\nc.")
+    assert not rule_check("format", "koala", 22, "", 1, "a.\n\nb.")
+    assert rule_check("format", "oasst", 30, "", 1, "**x**")
+
+
+class _ScriptedFollowBenchJudge:
+    """Stand-in for the FollowBench judge: one reply, recording the request."""
+
+    def __init__(self, content: str, stop_reason: str) -> None:
+        self.content = content
+        self.stop_reason = stop_reason
+        self.requests: list[tuple[list[tuple[str, str]], object]] = []
+
+    async def generate(self, input: list[object], config: object) -> object:
+        from inspect_ai.model import ModelOutput
+
+        self.requests.append(([(m.role, m.text) for m in input], config))  # type: ignore[attr-defined]
+        return ModelOutput.from_content(
+            "judge",
+            self.content,
+            stop_reason=self.stop_reason,  # type: ignore[arg-type]
+        )
+
+
+async def test_followbench_judge_instruction_one_user_message() -> None:
+    from custom_eval.benchmarks.followbench_tasks import (
+        JUDGE_CONFIG,
+        evaluation_prompt,
+        judge_instruction,
+    )
+
+    judge = _ScriptedFollowBenchJudge("1) ...\n['YES', 'NO']", "stop")
+    verdict, record = await judge_instruction(judge, "style", ["I0", "I1", "I2"], "OUT")  # type: ignore[arg-type]
+    assert verdict == (0, 0.5)
+    assert record == {
+        "judge_output": "1) ...\n['YES', 'NO']",
+        "judge_stop_reason": "stop",
+    }
+    # exactly one user message, no system message, only the official parameters
+    assert judge.requests == [
+        ([("user", evaluation_prompt("style", ["I0", "I1", "I2"], "OUT"))], JUDGE_CONFIG)
+    ]
+    # a context-length error is no verdict, even if its text holds one
+    judge = _ScriptedFollowBenchJudge("['YES'] too long", "model_length")
+    verdict, record = await judge_instruction(judge, "content", ["I0", "I1"], "OUT")  # type: ignore[arg-type]
+    assert verdict is None and record["judge_stop_reason"] == "model_length"
+
+
+def _followbench_sample(
+    category: str,
+    example_id: int,
+    level: int,
+    epoch: int,
+    hard: float,
+    soft: float,
+    satisfied: bool = True,
+) -> object:
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    return EvalSample(
+        id=f"{category}/{example_id}/{level}",
+        epoch=epoch,
+        input="q",
+        target="",
+        output=ModelOutput.from_content("m", "r"),
+        scores={
+            "s": Score(
+                value={"hard": hard, "soft": soft},
+                metadata={
+                    "category": category,
+                    "example_id": example_id,
+                    "level": level,
+                    "satisfied": [int(hard), soft] if satisfied else None,
+                },
+            )
+        },
+    )
+
+
+def test_followbench_metrics_average_categories_then_levels() -> None:
+    from custom_eval.benchmarks.followbench_tasks import (
+        CATEGORIES,
+        followbench_metrics,
+    )
+
+    # two groups per category; satisfied: content group 1 at levels 1-3 (and
+    # half of level 4's constraints), example group 2 at level 1; content
+    # group 2 level 5 had no verdict
+    def values(category: str, group: int, level: int) -> tuple[float, float]:
+        if category == "content" and group == 1 and level <= 3:
+            return 1.0, 1.0
+        if category == "content" and group == 1 and level == 4:
+            return 0.0, 0.5
+        if category == "example" and group == 2 and level == 1:
+            return 1.0, 1.0
+        return 0.0, 0.0
+
+    def problems(repeats: int) -> list[list[object]]:
+        return [
+            [
+                _followbench_sample(
+                    c,
+                    g,
+                    level,
+                    r,
+                    *(values(c, g, level) if r == 1 else (0.0, 0.0)),
+                    satisfied=not (c == "content" and g == 2 and level == 5),
+                )
+                for r in range(1, repeats + 1)
+            ]
+            for c in CATEGORIES
+            for g in (1, 2)
+            for level in range(1, 6)
+        ]
+
+    metrics, extra = followbench_metrics(_CTX, problems(1), 1)  # type: ignore[arg-type]
+    # HSR: strata (category, level) at 1/2: content L1-L3, example L1 -> 2/30
+    assert metrics["hsr"]["mean"] == pytest.approx(1 / 15)
+    assert metrics["ssr"]["mean"] == pytest.approx(2.25 / 30)
+    assert metrics["score"]["mean"] == pytest.approx((1 / 15 + 0.075) / 2)
+    # four strata of variance 1/2 over 2 problems, each weighted 1/30
+    assert metrics["hsr"]["stderr"] == pytest.approx(1 / 30)
+    assert metrics["hsr_l1"]["mean"] == pytest.approx((0.5 + 0.5) / 6)
+    assert metrics["ssr_l4"]["mean"] == pytest.approx(0.25 / 6)
+    assert metrics["hsr_content"]["mean"] == pytest.approx(0.3)
+    assert metrics["ssr_content"]["mean"] == pytest.approx(0.35)
+    assert metrics["hsr_style"]["mean"] == 0.0
+    # CSL: content groups 3 and 0, example groups 0 and 1, others 0
+    assert metrics["csl"]["mean"] == pytest.approx((1.5 + 0.5) / 6)
+    assert "per_repeat" not in metrics["hsr"]
+    assert extra == {"n_no_verdict": 1}
+
+    # repeat 2 satisfies nothing: each repeat's value, pooled as their mean
+    metrics, extra = followbench_metrics(_CTX, problems(2), 2)  # type: ignore[arg-type]
+    assert metrics["hsr"]["per_repeat"] == [pytest.approx(1 / 15), 0.0]
+    assert metrics["hsr"]["mean"] == pytest.approx(1 / 30)
+    assert metrics["csl"]["per_repeat"] == [pytest.approx(1 / 3), 0.0]
+    assert metrics["csl"]["mean"] == pytest.approx(1 / 6)
+    assert extra == {"n_no_verdict": 2}
+
+
+def _followbench_files(root: Path, swap: bool = False) -> None:
+    from custom_eval.benchmarks.followbench_tasks import CATEGORIES, GROUPS
+
+    folder = root / "YuxinJiang" / "FollowBench" / "data_en"
+    folder.mkdir(parents=True, exist_ok=True)
+    for category in CATEGORIES:
+        rows = []
+        for group in range(1, GROUPS[category] + 1):
+            source = {"content": "E2E", "situation": "vicuna"}.get(category, "oasst")
+            if category == "content" and group % 2 == 0:
+                source = "quora"
+            for level in range(1 if category == "example" else 0, 6):
+                rows.append(
+                    {
+                        "example_id": group,
+                        "category": category,
+                        "source": source,
+                        "level": level,
+                        "instruction": f"{category} {group} L{level} {{x}}",
+                        "target": f"target {category} {group} {level}",
+                    }
+                )
+        if swap and category == "style":
+            rows[1], rows[2] = rows[2], rows[1]
+        (folder / f"{category}_constraints.json").write_text(
+            json.dumps(rows), encoding="utf-8"
+        )
+
+
+def test_followbench_build_samples(tmp_path: Path) -> None:
+    from custom_eval.benchmarks.followbench_tasks import _followbench
+
+    _followbench_files(tmp_path)
+    samples = list(_followbench(BuildContext(tmp_path, None)).dataset)
+    assert len(samples) == 820
+    by_id = {s.id: s for s in samples}
+    assert samples[0].id == "content/1/1" and samples[-1].id == "mixed/17/5"
+    # the user message is the instruction, verbatim
+    assert by_id["style/3/2"].input == "style 3 L2 {x}"
+    # judged rows carry the evolution path from level 0
+    assert by_id["content/2/3"].metadata == {
+        "category": "content",
+        "example_id": 2,
+        "level": 3,
+        "source": "quora",
+        "rule_based": False,
+        "evolve_instructions": [f"content 2 L{n} {{x}}" for n in range(4)],
+    }
+    # rule-based: a rule source, every example row, format rows 22 and 30
+    assert by_id["content/1/2"].metadata["rule_based"]
+    assert by_id["content/1/2"].metadata["target"] == "target content 1 2"
+    assert by_id["example/40/5"].metadata["rule_based"]
+    assert by_id["format/22/1"].metadata["rule_based"]
+    assert by_id["format/30/5"].metadata["rule_based"]
+    assert not by_id["format/21/1"].metadata["rule_based"]
+    assert sum(s.metadata["rule_based"] for s in samples) == 13 * 5 + 200 + 10
+    _followbench_files(tmp_path, swap=True)
+    with pytest.raises(ValueError, match="expected 30 groups of levels 0..5"):
+        _followbench(BuildContext(tmp_path, None))
+
+
+def test_print_table_followbench_rows() -> None:
+    from rich.console import Console
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.results import print_table
+
+    def entry(mean: float, stderr: float | None = None) -> dict[str, float | None]:
+        return {"mean": mean, "stderr": stderr}
+
+    metrics = {
+        "score": entry(0.753, 0.011),
+        "hsr": entry(0.734, 0.012),
+        "ssr": entry(0.772, 0.01),
+        "csl": entry(3.3, 0.1),
+        **{f"hsr_l{n}": entry(0.8 - n / 100) for n in range(1, 6)},
+        **{f"ssr_l{n}": entry(0.9 - n / 100) for n in range(1, 6)},
+    }
+    result = {
+        "benchmark": "followbench",
+        "status": "success",
+        "repeats": 2,
+        "n_problems": 820,
+        "format_rate": None,
+        "truncation_rate": 0.005,
+        "metrics": metrics,
+    }
+    console = Console(record=True, width=200)
+    print_table([result], BENCHMARKS, console)
+    text = console.export_text()
+    assert "FollowBench (%, mean ± stderr; CSL in levels)" in text
+    assert "Results (%" not in text and "Win rates" not in text
+    lines = text.splitlines()
+    header = next(line for line in lines if "Benchmark" in line)
+    assert [cell.strip() for cell in header.split("┃") if cell.strip()] == [
+        "Benchmark",
+        "Score",
+        "Metric",
+        "Avg",
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "CSL",
+        "Truncated",
+        "Problems",
+        "Repeats",
+    ]
+    rows = [
+        [cell.strip() for cell in line.split("│")[1:-1]]
+        for line in lines
+        if " HSR " in line or " SSR " in line
+    ]
+    assert rows == [
+        [
+            "followbench",
+            "75.30 ± 1.10",
+            "HSR",
+            "73.40 ± 1.20",
+            "79.00",
+            "78.00",
+            "77.00",
+            "76.00",
+            "75.00",
+            "3.30 ± 0.10",
+            "0.5",
+            "820",
+            "2",
+        ],
+        ["", "", "SSR", "77.20 ± 1.00", "89.00", "88.00", "87.00", "86.00", "85.00"]
+        + [""] * 4,
+    ]
+    failed = {"benchmark": "followbench", "status": "error"}
+    console = Console(record=True, width=200)
+    print_table([failed], BENCHMARKS, console)
+    line = next(line for line in console.export_text().splitlines() if " followbench " in line)
+    assert [cell.strip() for cell in line.split("│") if cell.strip()] == [
+        "followbench",
+        "error",
+        *["-"] * 11,
+    ]

@@ -55,9 +55,10 @@ every run also writes full Inspect logs.
    ```
 
 The results are printed as tables (accuracy benchmarks, then win-rate
-benchmarks): the Score (the headline metric, % ± stderr), strict and lenient
-(math), pass@k (k = repeats), win, length-controlled win and tie rates, the
-format rate, the truncation rate, problems and repeats. Everything is also
+benchmarks, then FollowBench): the Score (the headline metric, % ± stderr),
+strict and lenient (math), pass@k (k = repeats), win, length-controlled win and
+tie rates, HSR and SSR by level and CSL (FollowBench), the format rate, the
+truncation rate, problems and repeats. Everything is also
 written to a new run folder in `output_dir` (see [Outputs](#outputs)). The
 exit code is 0 only if every benchmark succeeded. To continue an interrupted
 run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
@@ -81,13 +82,15 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `ifeval` | 541 | IFEval | prompt-level strict |
 | `ifbench` | 300 | IFBench | prompt-level loose |
 | `infobench` | 500 | InFoBench (Easy and Hard Sets), 2,250 decomposed questions, official judging | DRFR |
+| `followbench` | 820 | FollowBench (English): 164 instructions, each with 1 to 5 added constraints; official rules and judging | (HSR + SSR) / 2 |
 | `vmlu` | 9,833 | VMLU official test: a submission file for vmlu.ai, no local score | - |
 | `vmlu_dev`, `vmlu_valid` | 303, 744 | VMLU dev and validation sets | lenient |
 | `hh_helpful_winrate` | 1947 | HH-RLHF helpful single-turn test prompts vs the chosen response, DPO's judge prompt | win rate |
 | `alpaca_eval2` | 805 | AlpacaEval 2 vs GPT-4 Turbo, official judging | LC win rate |
 | `arena_hard_v01` | 500 | Arena-Hard-Auto v0.1 vs GPT-4-0314, official judging | win rate |
 
-`infobench` and the last three need an LLM judge (see [LLM judge](#llm-judge)).
+`infobench`, `followbench` and the last three need an LLM judge (see
+[LLM judge](#llm-judge)).
 Implementation choices, deviations from the official evaluations and what was
 verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md).
 
@@ -105,6 +108,7 @@ its own; your system prompt carries it.
 | `lcb_*` | LiveCodeBench's prompt minus its delimiter instructions | as above; the official runner, public + private tests, 6 s per test |
 | `ifeval`, `ifbench` | the prompt | the official checkers on the whole output (strict and loose, prompt and instruction level) |
 | `infobench` | the instruction, then a line break and the input if the row has one | the whole output, stripped; the judge answers each decomposed question YES or NO (see [LLM judge](#llm-judge)) |
+| `followbench` | the instruction | the whole output, stripped; FollowBench's shipped rule checks (350 instructions), else the judge answers YES or NO for each added constraint (470; see [LLM judge](#llm-judge)) |
 | VMLU | the question, a blank line, its choices | the choice letter, read leniently (below) |
 | judged | the query / instruction / prompt | the whole output, stripped (see [LLM judge](#llm-judge)) |
 
@@ -142,8 +146,8 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
   so stderrs are clustered by problem. Repeat k uses `seed + k - 1`, since a
   fixed seed repeats identical samples.
 - **Judged in both orders.** LLM judges favour a position, so a win needs both
-  orders (`hh_helpful_winrate`); AlpacaEval 2, Arena-Hard and InFoBench follow
-  their official code, with only the judge model changed.
+  orders (`hh_helpful_winrate`); AlpacaEval 2, Arena-Hard, InFoBench and
+  FollowBench follow their official code, with only the judge model changed.
 - **Separate generation and scoring pools.** Slow scoring never holds a
   generation slot, so the server never idles; CPU checks run in worker
   processes.
@@ -187,6 +191,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` |
 | `infobench` | `kqsong/InFoBench` | `InfoBench.json` (one JSON object per line) |
+| `followbench` | `YuxinJiang/FollowBench` | `data_en/*_constraints.json` (the six English files) |
 | `hh_helpful_winrate` | `Anthropic/hh-rlhf` | `helpful-*/test.jsonl.gz` |
 | `alpaca_eval2` | `tatsu-lab/alpaca_eval` | `alpaca_eval_gpt4_baseline.json`, `df_gamed.csv` |
 | `arena_hard_v01` | `lmarena-ai/arena-hard-auto` | `data/arena-hard-v0.1/question.jsonl`, `data/arena-hard-v0.1/model_answer/gpt-4-0314.jsonl` |
@@ -219,8 +224,9 @@ printed at the start:
 - `results_metadata.jsonl`: per benchmark, every metric's `mean` and clustered
   `stderr` (with repeats: `per_repeat` and, for accuracy, `pass@k`),
   `format_rate`, `truncation_rate`, `mean_output_tokens`, counts and the log
-  path. Judged benchmarks add `n_no_verdict`; `vmlu` adds `submission` and
-  `n_no_answer`.
+  path. Judged benchmarks add `n_no_verdict`; `followbench` adds HSR and SSR
+  per level (`hsr_l1` ..) and per category (`hsr_content` ..), and `csl`;
+  `vmlu` adds `submission` and `n_no_answer`.
 - `output_raw/<benchmark>.jsonl`: one line per generation (repeat 1 of every
   problem in dataset order, then repeat 2, ...): messages, output, reasoning,
   stop reason, usage, answer, scores and the full judgement (judge calls
@@ -284,8 +290,26 @@ proprietary judges.
   Score is DRFR: YES answers over all answers, pooled over every instruction
   (and repeat).
 
-`alpaca_eval2`, `arena_hard_v01` and `infobench` send only their official
-parameters, not `judge.sampling`.
+- `followbench`: FollowBench's official judging (`llm_eval.py`,
+  `gpt4_based_evaluation.py`) of the 470 instructions without a rule check:
+  one user message with the instruction's evolution (the initial instruction,
+  then the instruction at each level up to yours), your output and the request
+  to end with a Python list of YES/NO, one per added constraint; `temperature:
+  0`, `max_tokens: 1024`, no system message. The reply's last line is read:
+  at level 1, `YES` (else `NO`) anywhere in it; above, a list of one `YES` or
+  `NO` (`PARTIAL`, `MAYBE`, `UNKNOWN`, `N/A` count as NO) per constraint. A
+  reply without one counts as no constraint satisfied (upstream leaves it to
+  be fixed by hand). HSR: outputs satisfying all their constraints; SSR:
+  constraints satisfied (a rule check gives one verdict for both); each per
+  category and level, averaged over the 6 categories at each level, then over
+  the 5 levels (the paper's Table 2). The Score is (HSR + SSR) / 2. CSL: the
+  levels satisfied in a row from level 1, averaged over each category's
+  instructions, then over the categories. A thinking judge spends the 1,024
+  tokens on reasoning too; `n_no_verdict` counts the replies left without a
+  verdict.
+
+`alpaca_eval2`, `arena_hard_v01`, `infobench` and `followbench` send only their
+official parameters, not `judge.sampling`.
 
 ## Adding a benchmark
 

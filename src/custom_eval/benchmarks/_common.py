@@ -99,7 +99,8 @@ class Benchmark:
         submission: Builds the benchmark's submission file (`vmlu`: the
             majority-voted answers, uploaded to vmlu.ai), or None for none.
         table: Terminal table showing the benchmark: `accuracy` (strict,
-            lenient, pass@k) or `winrate` (win rates vs a reference).
+            lenient, pass@k), `winrate` (win rates vs a reference) or
+            `followbench` (HSR and SSR by level, CSL).
     """
 
     name: str
@@ -115,7 +116,7 @@ class Benchmark:
     judge_no_thinking: bool
     aggregate: Aggregate | None
     submission: Submission | None
-    table: Literal["accuracy", "winrate"]
+    table: Literal["accuracy", "winrate", "followbench"]
 
 
 def score_metrics(keys: tuple[str, ...]) -> list[Metric | dict[str, list[Metric]]]:

@@ -9,6 +9,7 @@ upstream LICENSE. Fetched 2026-11-23.
 | `lcb/` | same | `check.py` | new entry point; `check_correctness` from `compute_code_generation_metrics.py`, test decoding from `benchmarks/code_generation.py` (changes listed in its header) |
 | `ifeval/` | google-research/google-research `master`, `instruction_following_eval/` (Apache-2.0) | `instructions.py`, `instructions_registry.py`, `instructions_util.py` | see below |
 | `ifbench/` | allenai/IFBench `main`, `ifbench/` (Apache-2.0) | `instructions.py`, `classic_instructions.py`, `instructions_registry.py`, `instructions_util.py` | see below |
+| `followbench/` | YJiangcm/FollowBench `master`, `code/` (Apache-2.0), fetched 2027-01-02 | `rule_based_evaluation.py` | only the rule checks (`contain_word` .. `check_match`), verbatim; the file readers and writers and their imports are left out |
 | `nltk_data/` | nltk/nltk_data `gh-pages` (Apache-2.0) | English parts of `punkt_tab`, `stopwords`, `averaged_perceptron_tagger_eng` | only the English files are kept |
 
 Changes to the IFEval / IFBench code (nothing that alters a verdict):
