@@ -51,9 +51,11 @@ User decisions:
   exit 2), `-m`/`--model`. A run folder's `config.yaml` holds the config the
   run used, with the overrides and the served model id; resume checks against
   it: a moved server serving the same model resumes, another model is refused.
-- Concurrency (2026-11-24/25/28): generation is capped by
+- Concurrency (2026-11-24/25/28, 2027-01-02): generation is capped by
   min(`max_generation_workers`, problems x repeats over all benchmarks), which
-  also sizes the HTTP pool (never below Inspect's 1,000) and caps the judge;
+  also sizes the HTTP pool (never below Inspect's 1,000); judge requests by
+  `max_judge_workers` (top-level, required by judged benchmarks, used as given;
+  its own connection pool, so separate also at the evaluated model's URL);
   scoring by `max_score_workers` (worker processes; code tests hold a slot;
   `max_subprocesses` matches). Every sample may be active, so a sample being
   scored never holds a generation worker.
@@ -578,7 +580,8 @@ The judge is always an open-weight model on vLLM, so judged scores are not
 comparable to leaderboards with proprietary judges (user decision 2026-11-24).
 No general judge framework; each benchmark hard-codes its prompt and verdict
 reading (2026-12-01); references are the official ones. `judge:` holds `url`,
-`model`, `sampling`; the judge is bound as model role `judge`.
+`model`, `sampling`; the judge is bound as model role `judge`; top-level
+`max_judge_workers` caps its requests (2027-01-02).
 `Benchmark.judge`: `sampling` sends the config's sampling, `official` only the
 official parameters.
 

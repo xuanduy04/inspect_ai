@@ -57,6 +57,11 @@ max_generation_workers: 100000
 # together. Each is one CPU-bound process: size it to the CPU cores scoring may use.
 max_score_workers: 512
 
+# Concurrent requests to the LLM judge's server (the config's `judge`), all benchmarks together;
+# separate from `max_generation_workers`, which caps the evaluated model's requests. Required
+# when `benchmarks` lists a judged benchmark (see "LLM judge" in README.md); ignored otherwise.
+max_judge_workers: 256
+
 benchmarks: [math500, aime24, aime25, aime26, minerva_math, olympiadbench, humaneval, mbpp, lcb_v5, lcb_v6, ifeval, ifbench]
 
 # Optional. Generations per problem: `default` for every benchmark not listed here (1 without it),

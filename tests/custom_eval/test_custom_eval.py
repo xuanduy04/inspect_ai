@@ -724,6 +724,9 @@ def test_example_configs() -> None:
         {"max_generation_workers": True},
         {"max_score_workers": 0},
         {"max_score_workers": True},
+        {"max_judge_workers": 0},
+        {"max_judge_workers": True},
+        {"max_judge_workers": "8"},
         {"max_connections": 8},
         {"repeats": 4},  # a count per benchmark, in a map
         {"repeats": None},
@@ -989,6 +992,7 @@ def test_save_config_round_trip(tmp_path: Path) -> None:
                 "model": "Qwen/Qwen3-32B",
                 "sampling": {"temperature": 0.6, "seed": 7},
             },
+            max_judge_workers=16,
         )
     )
     path = tmp_path / "config.yaml"
@@ -1061,6 +1065,48 @@ def test_pool_limits_raise_inspects_pool_to_max_generation_workers(
     api._init_config = GenerateConfig(max_connections=100_000)
     client = api._create_http_client()
     assert client._transport._kwargs["limits"].max_connections == 100_000
+
+
+async def test_judge_cap_is_separate_from_the_evaluated_models_at_one_url() -> None:
+    from contextlib import AsyncExitStack
+
+    import anyio
+
+    from custom_eval.cli import GENERATION_POOL
+    from custom_eval.judge import judge_model
+    from custom_eval.model import connect_model
+    from inspect_ai.model import Model
+
+    # judge and evaluated model served at the same URL: a self-judging run
+    url = "http://separate-judge-cap:8000"
+    evaluated = connect_model(url, "m", {}, 3, GENERATION_POOL)
+    judges = [judge_model({"url": url}, "m", s, 2) for s in (True, False)]
+    assert evaluated.config.max_connections == 3
+    assert [j.config.max_connections for j in judges] == [2, 2]
+
+    async def blocked(model: Model) -> bool:
+        with anyio.move_on_after(0.2) as scope:
+            async with model._connection_concurrency(model.config):
+                pass
+        return scope.cancelled_caught
+
+    async with AsyncExitStack() as stack:
+
+        async def hold(model: Model) -> None:
+            # a slot that is not free fails the test instead of hanging it
+            with anyio.fail_after(1):
+                await stack.enter_async_context(
+                    model._connection_concurrency(model.config)
+                )
+
+        # both judge models (sampling and official) share the judge's 2 slots
+        for judge in judges:
+            await hold(judge)
+        assert await blocked(judges[0]) and await blocked(judges[1])
+        # the evaluated model still has its own 3
+        for _ in range(3):
+            await hold(evaluated)
+        assert await blocked(evaluated)
 
 
 def test_api_base() -> None:
@@ -1858,6 +1904,25 @@ def test_judged_benchmark_requires_judge(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
+def test_judged_benchmark_requires_max_judge_workers(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    from custom_eval.cli import run
+
+    config = validate_config(
+        _config(
+            benchmarks=["hh_helpful_winrate"],
+            judge={"url": "http://judge:8000"},
+            output_dir=str(tmp_path / "out"),
+        )
+    )
+    with pytest.raises(ConfigError, match="config.max_judge_workers: required by"):
+        run(config, None, Console())
+    assert not (tmp_path / "out").exists()
+    # without a judged benchmark it is not needed
+    assert "max_judge_workers" not in validate_config(_config())
+
+
 def test_run_gives_each_benchmark_its_own_repeats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1893,12 +1958,16 @@ def test_run_gives_each_benchmark_its_own_repeats(
         requests.append((messages[0].text, config.seed))
         return ModelOutput.from_content("m", "So \\boxed{1}")
 
-    connected: list[int | None] = []
+    connected: list[tuple[int | None, str]] = []
 
     def connect_model(
-        url: str, model_id: str, sampling: dict[str, Any], workers: int | None
+        url: str,
+        model_id: str,
+        sampling: dict[str, Any],
+        workers: int | None,
+        connection_pool: str,
     ) -> Model:
-        connected.append(workers)
+        connected.append((workers, connection_pool))
         return inspect_get_model(
             "mockllm/model",
             config=generate_config(sampling, workers),
@@ -1929,7 +1998,7 @@ def test_run_gives_each_benchmark_its_own_repeats(
     )
     assert cli.run(config, None, Console(record=True, width=200)) == 0
     # the cap counts problems x repeats per benchmark: 2 x 4 + 3 x 2
-    assert connected == [14]
+    assert connected == [(14, cli.GENERATION_POOL)]
     # each task carries its repeats as epochs; max_samples is the largest task
     assert "epochs" not in eval_set_options[0]
     assert eval_set_options[0]["max_samples"] == 8
@@ -2824,6 +2893,7 @@ def test_alpaca_eval_with_an_unknown_judge_stops_before_anything_runs(
             data_dir=str(tmp_path / "data"),
             output_dir=str(tmp_path / "out"),
             judge={"url": "http://judge:8000"},
+            max_judge_workers=4,
         )
     )
     # raised before the run folder exists, so before any request

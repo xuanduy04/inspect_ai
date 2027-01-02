@@ -40,6 +40,10 @@ from custom_eval.solver import system_prompt_generate
 from inspect_ai import eval_set, task_with
 from inspect_ai.log import read_eval_log
 
+GENERATION_POOL = "generation"
+"""Connection pool of the evaluated model, capped by `max_generation_workers`
+(the judge's is `JUDGE_ROLE`, capped by `max_judge_workers`)."""
+
 TABLE_WIDTH = 160
 """Console width used when stdout is not a terminal."""
 
@@ -60,8 +64,9 @@ RESUME_KEYS = (
 """Config keys that must be unchanged to resume a run (they change what is generated
 or how it is scored). `model` is compared as the served model id, which both
 configs hold (see `run`). `url`, `data_dir`, `bigcodebench_python`,
-`max_generation_workers` and `max_score_workers` may change; `output_dir` and `exp_name` are not used by a
-resume (the run folder is given)."""
+`max_generation_workers`, `max_score_workers` and `max_judge_workers` may
+change; `output_dir` and `exp_name` are not used by a resume (the run folder is
+given)."""
 
 
 def check_resume(config: RunConfig, run_dir: Path) -> None:
@@ -124,6 +129,8 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     judged = [b.name for b in benchmarks if b.judge is not None]
     if judged and "judge" not in config:
         raise ConfigError(f"config.judge: required by {judged}")
+    if judged and "max_judge_workers" not in config:
+        raise ConfigError(f"config.max_judge_workers: required by {judged}")
 
     data_dir = Path(config["data_dir"])
     ensure_data([spec for b in benchmarks for spec in b.data], data_dir)
@@ -185,7 +192,7 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     # at most every sample of every benchmark is in flight at once (max_samples
     # below), so the cap is at most the run's number of samples
     generation_workers = min(config["max_generation_workers"], sum(n_samples))
-    model = connect_model(url, model_id, sampling, generation_workers)
+    model = connect_model(url, model_id, sampling, generation_workers, GENERATION_POOL)
     if judge is not None:
         # connect now so a bad judge URL fails before generation starts
         judge_id = judge_model_id(judge)
@@ -194,9 +201,13 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
             # a judge whose thinking cannot be turned off stops the whole run
             no_thinking_switch(judge_id, no_thinking)
         # `sampling` judges carry the config's judge sampling; `official` ones
-        # only what the benchmark's official implementation sends
+        # only what the benchmark's official implementation sends. Both share
+        # the judge's cap, max_judge_workers, which is separate from the
+        # evaluated model's
         judges = {
-            kind: judge_model(judge, judge_id, kind == "sampling", generation_workers)
+            kind: judge_model(
+                judge, judge_id, kind == "sampling", config["max_judge_workers"]
+            )
             for kind in {b.judge for b in benchmarks if b.judge is not None}
         }
         tasks = [
@@ -223,10 +234,10 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     # Generation and scoring are separate pools: every sample may be active at
     # once (max_samples, per task: the largest task's samples), so a sample
     # being scored never holds back another's generation. Requests are capped
-    # by generation_workers (the model's max_connections, and separately the
-    # judge's); CPU scoring by max_score_workers (score slots, and
-    # max_subprocesses so Inspect's own subprocess cap is not lower). No
-    # epochs here: each task carries its own.
+    # by generation_workers (the model's max_connections) and, separately,
+    # judge requests by max_judge_workers (the judge's); CPU scoring by
+    # max_score_workers (score slots, and max_subprocesses so Inspect's own
+    # subprocess cap is not lower). No epochs here: each task carries its own.
     _, headers = eval_set(
         tasks,
         log_dir=str(log_dir),

@@ -58,6 +58,10 @@ class RunConfig(TypedDict):
         max_score_workers: Maximum concurrent scoring jobs (math checks,
             instruction checks, code tests), across all benchmarks. Scoring
             never holds a generation worker.
+        max_judge_workers: Maximum concurrent requests to the LLM judge's vLLM
+            server, across all benchmarks, separate from
+            `max_generation_workers` (the evaluated model's); required when a
+            benchmark that needs the judge is listed.
         benchmarks: Benchmarks to run
             (see `custom_eval.benchmarks.BENCHMARKS`).
         repeats: Generations per problem. `default` is the count of every
@@ -82,6 +86,7 @@ class RunConfig(TypedDict):
     exp_name: NotRequired[str | None]
     max_generation_workers: int
     max_score_workers: int
+    max_judge_workers: NotRequired[int]
     benchmarks: list[str]
     repeats: NotRequired[dict[str, int]]
     sampling: NotRequired[dict[str, Any]]
@@ -159,6 +164,7 @@ def validate_config(data: Any) -> RunConfig:
             "model": (str,),
             "answer": (object,),
             "exp_name": (str, type(None)),
+            "max_judge_workers": (int,),
             "repeats": (dict,),
             "sampling": (dict,),
             "judge": (dict,),
@@ -169,6 +175,8 @@ def validate_config(data: Any) -> RunConfig:
         raise ConfigError("config.max_generation_workers: must be >= 1")
     if data["max_score_workers"] < 1:
         raise ConfigError("config.max_score_workers: must be >= 1")
+    if "max_judge_workers" in data and data["max_judge_workers"] < 1:
+        raise ConfigError("config.max_judge_workers: must be >= 1")
     if not data["benchmarks"] or not all(
         isinstance(b, str) for b in data["benchmarks"]
     ):

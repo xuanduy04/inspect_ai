@@ -179,6 +179,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `exp_name` | no (`""`) | Prefix of the run folder's name. |
 | `max_generation_workers` | yes | Maximum concurrent requests (capped at the run's samples; the HTTP pool is raised to match). Keep `ulimit -n` well above it. |
 | `max_score_workers` | yes | Maximum concurrent scoring jobs (math and IF checks in worker processes, code tests). |
+| `max_judge_workers` | for judged benchmarks | Maximum concurrent requests to the LLM judge, separate from `max_generation_workers` (see [LLM judge](#llm-judge)). |
 | `benchmarks` | yes | Names from [Benchmarks](#benchmarks). |
 | `repeats` | no (1) | Generations per problem: `default` for every benchmark not listed (1 without it), `benchmark: n` for benchmarks in `benchmarks`. |
 | `sampling` | no | Request parameters; absent keys are not sent. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` are standard; others (`top_k`, `chat_template_kwargs`, ...) go in the request body as is. |
@@ -312,12 +313,15 @@ judge:
   url: https://judge-node:8000/v1
   model: Qwen/Qwen3-32B            # optional
   sampling: {temperature: 0.6, seed: 0}   # optional, hh_helpful_winrate only
+max_judge_workers: 256             # top-level, next to max_generation_workers
 ```
 
 Each judged benchmark fixes its prompt and verdict reading in the code. The
-judge gets at most as many requests in flight as the evaluated model. Judges
-are open-weight, so judged scores are not comparable to leaderboards with
-proprietary judges.
+judge gets at most `max_judge_workers` requests in flight, over all judged
+benchmarks together; this cap is separate from `max_generation_workers`, which
+caps the evaluated model's requests, also when both are served at the same URL.
+Judges are open-weight, so judged scores are not comparable to leaderboards
+with proprietary judges.
 
 - `hh_helpful_winrate`: DPO's prompt after an empty system message, once with
   your response as A and once as B; only `More helpful: A/B` in the final

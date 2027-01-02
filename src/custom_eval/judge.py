@@ -93,7 +93,7 @@ def judge_model(
     judge: JudgeConfig,
     model_id: str,
     sampling: bool,
-    max_generation_workers: int | None,
+    max_judge_workers: int,
 ) -> Model:
     """Connect to the judge's vLLM server (same access rules as the evaluated model).
 
@@ -103,11 +103,13 @@ def judge_model(
         sampling: Whether requests carry the config's judge `sampling`. Without
             it, a request carries only what each call sets (the official
             parameters of the benchmarks that judge that way).
-        max_generation_workers: Maximum concurrent judge requests, or None for
-            Inspect's default.
+        max_judge_workers: Maximum concurrent judge requests (the run's
+            `max_judge_workers`), shared by every judge model of the run and
+            separate from the evaluated model's cap, also when both are served
+            at the same URL.
 
     Returns:
         The judge model.
     """
     params = judge["sampling"] if sampling and "sampling" in judge else {}
-    return connect_model(judge["url"], model_id, params, max_generation_workers)
+    return connect_model(judge["url"], model_id, params, max_judge_workers, JUDGE_ROLE)

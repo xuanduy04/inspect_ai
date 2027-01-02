@@ -87,8 +87,24 @@ class NoAuthVLLMAPI(VLLMAPI):
     cannot be reached is retried like any other transient error, also on
     localhost (Inspect's vLLM provider gives up at once on an unreachable
     localhost server). The connection pool holds at least `max_connections`
-    (the run's `max_generation_workers`) connections, see `pool_limits`.
+    (the run's `max_generation_workers`, or `max_judge_workers` for the judge)
+    connections, see `pool_limits`.
+
+    Attributes:
+        connection_pool: Name of the concurrency pool whose `max_connections`
+            caps this model's in-flight requests, per server URL (set by
+            `connect_model`). Models with different pools never share a cap,
+            also at the same URL, so the judge's cap stays separate from the
+            evaluated model's.
     """
+
+    connection_pool: str = ""
+
+    @override
+    def connection_key(self) -> str:
+        # Inspect keys a vLLM pool by its URL alone, and the first model to
+        # use a key fixes its cap for every model sharing it
+        return f"{self.connection_pool}@{super().connection_key()}"
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
@@ -254,6 +270,7 @@ def connect_model(
     model_id: str,
     sampling: dict[str, Any],
     max_generation_workers: int | None,
+    connection_pool: str,
 ) -> Model:
     """Create the Inspect model for a served vLLM model.
 
@@ -263,14 +280,20 @@ def connect_model(
         sampling: Sampling parameters (absent keys are not sent).
         max_generation_workers: Maximum concurrent generation requests, or None
             for Inspect's default.
+        connection_pool: Name of the pool `max_generation_workers` caps (see
+            `NoAuthVLLMAPI.connection_pool`): models of one pool at one URL
+            share the cap; models of different pools never do.
 
     Returns:
         The model.
     """
-    return get_model(
+    model = get_model(
         f"{PROVIDER}/{model_id}",
         config=generate_config(sampling, max_generation_workers),
         base_url=api_base(url),
         client_timeout=REQUEST_TIMEOUT_S,
         memoize=False,
     )
+    assert isinstance(model.api, NoAuthVLLMAPI)
+    model.api.connection_pool = connection_pool
+    return model
