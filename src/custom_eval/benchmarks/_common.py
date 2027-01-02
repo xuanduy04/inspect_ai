@@ -24,10 +24,13 @@ class BuildContext:
     Attributes:
         data_dir: Root data directory (Hub layout).
         judge: LLM judge config, if the run has one.
+        bigcodebench_python: The BigCodeBench environment's Python
+            (`bigcodebench_python`), if the config has one.
     """
 
     data_dir: Path
     judge: JudgeConfig | None
+    bigcodebench_python: str | None
 
 
 Aggregate = Callable[

@@ -59,8 +59,8 @@ RESUME_KEYS = (
 )
 """Config keys that must be unchanged to resume a run (they change what is generated
 or how it is scored). `model` is compared as the served model id, which both
-configs hold (see `run`). `url`, `data_dir`, `max_generation_workers` and
-`max_score_workers` may change; `output_dir` and `exp_name` are not used by a
+configs hold (see `run`). `url`, `data_dir`, `bigcodebench_python`,
+`max_generation_workers` and `max_score_workers` may change; `output_dir` and `exp_name` are not used by a
 resume (the run folder is given)."""
 
 
@@ -157,7 +157,13 @@ def run(config: RunConfig, resume_dir: Path | None, console: Console) -> int:
     )
 
     judge = config["judge"] if "judge" in config else None
-    ctx = BuildContext(data_dir=data_dir, judge=judge)
+    ctx = BuildContext(
+        data_dir=data_dir,
+        judge=judge,
+        bigcodebench_python=config["bigcodebench_python"]
+        if "bigcodebench_python" in config
+        else None,
+    )
     configure_score_workers(config["max_score_workers"])
     n_repeats = [repeats(config, b.name) for b in benchmarks]
     seed = sampling["seed"] if "seed" in sampling else None

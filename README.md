@@ -81,6 +81,7 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `lcb_v5`, `lcb_v6` | 880, 1055 | LiveCodeBench, whole release v5 / v6 | pass@1 |
 | `codeforces` | 422 | Open-R1 Codeforces, `verifiable` test split (Python prompts; contests of Aug 2024 to Feb 2025, standard input/output) | pass@1 |
 | `code_contests`, `code_contests_valid` | 165, 117 | CodeContests (DeepMind, AlphaCode's dataset), test / valid split | pass@1 |
+| `bigcodebench_instruct` | 1,140 | BigCodeBench-Instruct (full set, v0.1.4), official prompt and runner | pass@1 |
 | `ifeval` | 541 | IFEval | prompt-level strict |
 | `ifbench` | 300 | IFBench | prompt-level loose |
 | `infobench` | 500 | InFoBench (Easy and Hard Sets), 2,250 decomposed questions, official judging | DRFR |
@@ -92,7 +93,8 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `arena_hard_v01` | 500 | Arena-Hard-Auto v0.1 vs GPT-4-0314, official judging | win rate |
 
 `infobench`, `followbench` and the last three need an LLM judge (see
-[LLM judge](#llm-judge)).
+[LLM judge](#llm-judge)); `bigcodebench_instruct` needs its own Python
+environment (see [BigCodeBench environment](#bigcodebench-environment)).
 Implementation choices, deviations from the official evaluations and what was
 verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md).
 
@@ -100,7 +102,8 @@ verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmar
 
 Only the final output is judged: reasoning (`reasoning_content`, `<think>`) is
 left out, but saved in `output_raw/`. The suite adds no format instruction of
-its own; your system prompt carries it.
+its own; your system prompt carries it. The one exception is
+`bigcodebench_instruct`, whose official prompt asks for a markdown code block.
 
 | Benchmarks | User message | Answer and check |
 |---|---|---|
@@ -110,6 +113,7 @@ its own; your system prompt carries it.
 | `lcb_*` | LiveCodeBench's prompt minus its delimiter instructions | as above; the official runner, public + private tests, 6 s per test |
 | `codeforces` | Open-R1's Python prompt minus its code-block instruction | as above; Open-R1's grader (its piston `run` script): official + generated tests, one at a time, stopping at the first failure; the problem's time limit per test and memory limit (`ulimit -v`); exact output after whitespace and yes/no normalization, or the problem's checker |
 | `code_contests*` | the description, a blank line, `Write a Python 3 program that reads from standard input and writes to standard output.` | as above; every public, private and generated test, each in a fresh interpreter under the problem's limits as DeepMind's harness sets them (CPU time: the time limit in whole seconds, at least 1; memory: the limit + 32 MiB; wall clock: 30 x the time limit); a test passes if the program exits 0 and DeepMind's output check accepts it (whitespace-separated tokens, case-insensitive, numbers within 1e-5) |
+| `bigcodebench_instruct` | `Please provide a self-contained Python script that solves the following problem in a markdown code block:`, a line break, the task's `instruct_prompt`, a line break (the official prompt) | as above, placed after the task's code prompt with a `pass` body (official calibration, so the prompt's imports are there); the official runner (the task's unittest `TestCases`, 241 s per task, 30 GiB memory) in the BigCodeBench environment |
 | `ifeval`, `ifbench` | the prompt | the official checkers on the whole output (strict and loose, prompt and instruction level) |
 | `infobench` | the instruction, then a line break and the input if the row has one | the whole output, stripped; the judge answers each decomposed question YES or NO (see [LLM judge](#llm-judge)) |
 | `followbench` | the instruction | the whole output, stripped; FollowBench's shipped rule checks (350 instructions), else the judge answers YES or NO for each added constraint (470; see [LLM judge](#llm-judge)) |
@@ -179,6 +183,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `repeats` | no (1) | Generations per problem: `default` for every benchmark not listed (1 without it), `benchmark: n` for benchmarks in `benchmarks`. |
 | `sampling` | no | Request parameters; absent keys are not sent. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` are standard; others (`top_k`, `chat_template_kwargs`, ...) go in the request body as is. |
 | `judge` | for judged benchmarks | `url`, `model`, `sampling` of the judge (see [LLM judge](#llm-judge)). |
+| `bigcodebench_python` | for `bigcodebench_instruct` | Python of the BigCodeBench environment (see [BigCodeBench environment](#bigcodebench-environment)). |
 
 ## Dataset files
 
@@ -195,6 +200,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `humaneval_plus` | `evalplus/humanevalplus` | `data/*.parquet` |
 | `mbpp` | `google-research-datasets/mbpp` | `full/test-*.parquet` |
 | `mbpp_plus` | `evalplus/mbppplus` | `data/*.parquet` |
+| `bigcodebench_instruct` | `bigcode/bigcodebench` | `data/v0.1.4-*.parquet` |
 | `lcb_v5`, `lcb_v6` | `lighteval/code_generation_lite` | `v1/` .. `v5/` (4.2 GB), `v1/` .. `v6/` (4.3 GB); the whole repository is over 100 GB |
 | `codeforces` | `open-r1/codeforces` | `verifiable-prompts/test-*.parquet` (55 MB) and `generated_tests/test_cases_<contest>.parquet` for the split's 63 contests (9.2 GB); the whole repository is over 110 GB |
 | `code_contests`, `code_contests_valid` | `deepmind/code_contests` | `data/test-*.parquet` (63 MB), `data/valid-*.parquet` (52 MB); the train split (7 GB) is not needed |
@@ -222,6 +228,43 @@ python examples/custom_eval/prepare_vmlu.py vmlu_mqa_v1.5.zip --data-dir <data_d
 The script needs only Python, checks each file's sha256, and writes the files
 unchanged. A run whose VMLU files are missing stops (exit 2) and prints this
 command.
+
+## BigCodeBench environment
+
+BigCodeBench's tests import 62 libraries (pandas, matplotlib, seaborn, scikit-learn,
+TensorFlow, Django, ...) at the versions its official evaluation pins, which install
+only on Python 3.10. They run in a separate environment, built once; only pip uses
+the network. Its files are in `examples/custom_eval/bigcodebench/`.
+
+1. Download these six files in any connected browser and transfer them unchanged
+   into `examples/custom_eval/bigcodebench/bigcodebench-assets/`. The shorter Python
+   filename `python-3.10.16-linux-x86_64.tar.gz` also works.
+   1. [CPython 3.10.16 for Linux x86-64](https://github.com/astral-sh/python-build-standalone/releases/download/20250317/cpython-3.10.16%2B20250317-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz)
+   2. [stopwords.zip](https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/stopwords.zip)
+   3. [words.zip](https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/words.zip)
+   4. [punkt.zip](https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/tokenizers/punkt.zip)
+   5. [averaged_perceptron_tagger.zip](https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger.zip)
+   6. [vader_lexicon.zip](https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/sentiment/vader_lexicon.zip)
+2. From the repo root, inside a Linux x86-64 glibc container, with pip 22.3+ and a
+   fresh destination (a C/C++ compiler may be needed for scikit-image):
+
+   ```bash
+   bash examples/custom_eval/bigcodebench/build_bigcodebench_env.sh "$HOME/bigcodebench-env"
+   ```
+
+   The script checks the six files' sha256, unpacks the Python into the
+   destination, makes a venv there, installs
+   `examples/custom_eval/bigcodebench/bigcodebench-requirements-eval.txt` (a copy of
+   bigcodebench 0.2.5's `requirements-eval.txt`) with pip, puts the NLTK data in the
+   venv and checks that it loads.
+3. Paste the printed line into the run YAML, e.g.:
+
+   ```yaml
+   bigcodebench_python: /home/user/bigcodebench-env/venv/bin/python
+   ```
+
+Do not move the destination afterwards. A run checks that this Python imports the
+main libraries before anything is generated, else it stops (exit 2).
 
 ## Outputs
 
@@ -254,7 +297,7 @@ custom-eval run.yaml --resume /results/prompt-a-qwen-qwen3-8b-20261125-14_30_05
 
 Finished benchmarks are reused; failed or interrupted ones keep their
 completed samples and generate the rest; the results files are rewritten. You
-may change `url`, `data_dir` and the worker counts. Changing the model (as
+may change `url`, `data_dir`, `bigcodebench_python` and the worker counts. Changing the model (as
 served), the system prompts, `benchmarks`, `repeats`, `sampling` or `judge` is
 refused: start a new run.
 
@@ -345,6 +388,6 @@ per-sample means, and a `submission` for officially scored sets (see
 | `src/custom_eval/` | the suite: CLI, config, model access, results |
 | `src/custom_eval/benchmarks/` | the benchmarks and `NOTES.md` |
 | `src/custom_eval/_vendor/` | shipped checker code and NLTK data |
-| `examples/custom_eval/` | example config and `prepare_vmlu.py` |
+| `examples/custom_eval/` | example config, `prepare_vmlu.py`; `bigcodebench/`: the BigCodeBench environment builder, its requirements and assets |
 | `tests/custom_eval/` | the suite's tests |
 | `src/inspect_ai/`, `docs/`, `design/` | Inspect AI (upstream) |

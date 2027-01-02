@@ -356,6 +356,59 @@ Verified 2027-01-02 (partial, 100 of 287 runs): first Python 3 reference
 solutions of test problems pass 42/51 (failures: 6 multiple-answer problems,
 1 interactive, 2 CPU-limit kills); first incorrect ones fail 45/49; Inspect
 with a mock model: fenced and unfenced solutions pass all 201 / 274 tests.
+### bigcodebench_instruct
+`bigcode/bigcodebench` `data/v0.1.4-*.parquet` (the version bigcodebench 0.2.5
+evaluates), 1,140 tasks; id = `task_id`. Code: `code_tasks.py`, runner
+`_vendor/bigcodebench/check.py`, environment builder, requirements and assets
+in `examples/custom_eval/bigcodebench/`.
+
+User decisions (2027-01-02):
+- The full set (1,140), not Hard.
+- Tests run in a separate Python 3.10 environment with the official pins
+  (`requirements-eval.txt`: numpy 1.21.2, TensorFlow 2.11, ...; production is
+  3.12), given as `bigcodebench_python`; a script builds it from one input,
+  the folder.
+- Building it (handoff): only pip uses the network; the Python (standalone
+  CPython 3.10.16, python-build-standalone 20250317, Linux x86-64) and five
+  NLTK data zips (nltk_data commit `550b662`) are downloaded by hand into
+  `bigcodebench-assets/` and checked by sha256; pip installs `setuptools<70`
+  with the requirements (numba 0.55 needs `pkg_resources`). Every BigCodeBench
+  file lives in `examples/custom_eval/bigcodebench/`, with `bigcodebench`
+  spelled out in file names.
+- User message: the official chat prompt verbatim (`make_raw_chat_prompt`,
+  instruct split, no tokenizer), although its "in a markdown code block" is a
+  format instruction (the only one the suite sends).
+
+From the official code: calibration (`code_prompt` + `\n    pass\n` before the
+code, `evaluate.py`'s default); `untrusted_check` unchanged: 30 GiB address
+space and data, 10 MiB stack, 241 s for the test suite, status `pass` only
+when no test fails or errors.
+
+Chosen (**unreviewed**): the assets folder sits next to the script, so the
+build does not depend on the current directory; the runner runs with `-I`, in a session of its own with its output in a file, and
+kills its process group once the result is written (a pool the tested code
+leaves behind, e.g. BigCodeBench/363, otherwise holds the exec's pipes open
+and the sample never ends); the
+interpreter is checked before the run by importing matplotlib, numpy, pandas,
+scipy, seaborn and sklearn; `bigcodebench_python` may change on resume; 60 s
+kill margin; each failing test's traceback kept to 2,000 characters.
+
+Deviations: the suite's extraction (last fenced block, else the whole output),
+not the official tree-sitter `sanitize`; no ground-truth timing (officially
+only a floor under the same 240 s); no response prefill (the official
+vLLM/HF backends prefill, its OpenAI backend does not); the user's system
+prompt and sampling (officially none and greedy).
+
+Verified 2027-01-02: the script built the environment here (Python 3.10.20, the
+pinned packages, scikit-image 0.18 from source). Runner: pass, fail, `exit()`,
+a leftover fork (ends at once), calibration and `__main__` as expected; a test
+past the 240 s alarm is `fail`, as officially. CLI on a mock server answering
+each task's reference (`code_prompt` + `canonical_solution` in a fence),
+tests without network: 1,140 requests exactly [system, user] with the
+official message; 1,132 pass. Failing: 101, 176, 590, 1005 (network), 812,
+832 (permission checks, run as root), 363 (its `multiprocessing.Pool` runs
+to the time limit), 227 (no `pkg_resources`; passes with the setuptools pin
+added after). Interrupted, the resume sent only the unfinished sample.
 
 ## Instruction following
 

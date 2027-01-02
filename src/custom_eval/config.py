@@ -67,6 +67,10 @@ class RunConfig(TypedDict):
         sampling: Request parameters. Absent keys are not sent, so the server's
             defaults apply.
         judge: LLM judge; required when a benchmark that needs one is listed.
+        bigcodebench_python: Python of the environment that runs
+            `bigcodebench_instruct`'s tests (built by
+            `examples/custom_eval/bigcodebench/build_bigcodebench_env.sh`);
+            required when that benchmark is listed. It may change on resume.
     """
 
     url: str
@@ -82,6 +86,7 @@ class RunConfig(TypedDict):
     repeats: NotRequired[dict[str, int]]
     sampling: NotRequired[dict[str, Any]]
     judge: NotRequired[JudgeConfig]
+    bigcodebench_python: NotRequired[str]
 
 
 DEFAULT_KEY = "default"
@@ -157,6 +162,7 @@ def validate_config(data: Any) -> RunConfig:
             "repeats": (dict,),
             "sampling": (dict,),
             "judge": (dict,),
+            "bigcodebench_python": (str,),
         },
     )
     if data["max_generation_workers"] < 1:
