@@ -3102,13 +3102,14 @@ def test_followbench_benchmark_and_judge_config() -> None:
         "max_tokens": 1024,
     }
     followbench = BENCHMARKS["followbench"]
-    assert followbench.judge == "official" and not followbench.judge_no_thinking
+    # the judge answers with its thinking off (custom_eval.judge.NO_THINKING)
+    assert followbench.judge == "official" and followbench.judge_no_thinking
     assert (followbench.headline, followbench.table) == ("score", "followbench")
     assert not followbench.has_format and followbench.metrics == ()
 
 
 def test_followbench_evaluation_prompt_is_the_official_one() -> None:
-    from custom_eval.benchmarks.followbench_tasks import evaluation_prompt
+    from custom_eval.benchmarks.followbench_tasks import evaluation_prompt, follow_up
 
     # gpt4_based_evaluation.situation_evaluation_prompt, level 1
     assert evaluation_prompt("situation", ["I0 {x}", "I1"], "A\nB") == (
@@ -3138,6 +3139,10 @@ def test_followbench_evaluation_prompt_is_the_official_one() -> None:
     assert evaluation_prompt("format", ["I0", "I1"], "A").startswith(
         "Given an initial instruction, we add one format constraint and obtain"
     )
+    # the retry's follow-up turn is the prompt's own step 3
+    for level in range(1, 6):
+        path = [f"I{n}" for n in range(level + 1)]
+        assert evaluation_prompt("style", path, "A").endswith("\n3) " + follow_up(level))
 
 
 @pytest.mark.parametrize(
@@ -3196,46 +3201,87 @@ def test_followbench_rule_check_dispatch() -> None:
 
 
 class _ScriptedFollowBenchJudge:
-    """Stand-in for the FollowBench judge: one reply, recording the request."""
+    """Stand-in for the FollowBench judge: replies in order, recording requests."""
 
-    def __init__(self, content: str, stop_reason: str) -> None:
-        self.content = content
-        self.stop_reason = stop_reason
+    def __init__(self, replies: list[tuple[str, str]]) -> None:
+        self.replies = list(replies)
         self.requests: list[tuple[list[tuple[str, str]], object]] = []
 
     async def generate(self, input: list[object], config: object) -> object:
         from inspect_ai.model import ModelOutput
 
         self.requests.append(([(m.role, m.text) for m in input], config))  # type: ignore[attr-defined]
-        return ModelOutput.from_content(
-            "judge",
-            self.content,
-            stop_reason=self.stop_reason,  # type: ignore[arg-type]
-        )
+        content, stop_reason = self.replies.pop(0)
+        return ModelOutput.from_content("judge", content, stop_reason=stop_reason)  # type: ignore[arg-type]
 
 
-async def test_followbench_judge_instruction_one_user_message() -> None:
+async def test_followbench_judge_instruction_retries_with_follow_up() -> None:
     from custom_eval.benchmarks.followbench_tasks import (
         JUDGE_CONFIG,
         evaluation_prompt,
+        follow_up,
+        judge_instruction,
+    )
+    from custom_eval.judge import NO_THINKING
+    from inspect_ai.model import GenerateConfig
+
+    switch = NO_THINKING["Qwen3.6-27B"]
+    config = JUDGE_CONFIG.merge(GenerateConfig(extra_body=switch))
+    prompt = evaluation_prompt("style", ["I0", "I1", "I2"], "OUT")
+
+    # a readable verdict: one user message, no system message, the official
+    # parameters and the thinking-off switch only
+    judge = _ScriptedFollowBenchJudge([("1) ...\n['YES', 'NO']", "stop")])
+    verdict, calls = await judge_instruction(judge, "style", ["I0", "I1", "I2"], "OUT", switch)  # type: ignore[arg-type]
+    assert verdict == (0, 0.5)
+    assert calls == [
+        {"judge_output": "1) ...\n['YES', 'NO']", "judge_stop_reason": "stop", "verdict": [0, 0.5]}
+    ]
+    assert judge.requests == [([("user", prompt)], config)]
+    assert config.model_dump(exclude_none=True) == {
+        "temperature": 0.0,
+        "max_tokens": 1024,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+    }
+
+    # unreadable: the reply stays and the prompt's step 3 follows, twice at most
+    judge = _ScriptedFollowBenchJudge(
+        [("analysis, no list", "max_tokens"), ("['YES']", "stop"), ("['YES', 'YES']", "stop")]
+    )
+    verdict, calls = await judge_instruction(judge, "style", ["I0", "I1", "I2"], "OUT", switch)  # type: ignore[arg-type]
+    assert verdict == (1, 1.0)
+    assert [c["verdict"] for c in calls] == [None, None, [1, 1.0]]
+    assert [messages for messages, _ in judge.requests] == [
+        [("user", prompt)],
+        [("user", prompt), ("assistant", "analysis, no list"), ("user", follow_up(2))],
+        [
+            ("user", prompt),
+            ("assistant", "analysis, no list"),
+            ("user", follow_up(2)),
+            ("assistant", "['YES']"),
+            ("user", follow_up(2)),
+        ],
+    ]
+    assert all(c == config for _, c in judge.requests)
+
+
+async def test_followbench_judge_instruction_errors_without_a_verdict() -> None:
+    from custom_eval.benchmarks.followbench_tasks import (
+        JudgeVerdictError,
         judge_instruction,
     )
 
-    judge = _ScriptedFollowBenchJudge("1) ...\n['YES', 'NO']", "stop")
-    verdict, record = await judge_instruction(judge, "style", ["I0", "I1", "I2"], "OUT")  # type: ignore[arg-type]
-    assert verdict == (0, 0.5)
-    assert record == {
-        "judge_output": "1) ...\n['YES', 'NO']",
-        "judge_stop_reason": "stop",
-    }
-    # exactly one user message, no system message, only the official parameters
-    assert judge.requests == [
-        ([("user", evaluation_prompt("style", ["I0", "I1", "I2"], "OUT"))], JUDGE_CONFIG)
-    ]
-    # a context-length error is no verdict, even if its text holds one
-    judge = _ScriptedFollowBenchJudge("['YES'] too long", "model_length")
-    verdict, record = await judge_instruction(judge, "content", ["I0", "I1"], "OUT")  # type: ignore[arg-type]
-    assert verdict is None and record["judge_stop_reason"] == "model_length"
+    # three unreadable replies: the sample errors
+    judge = _ScriptedFollowBenchJudge([("maybe", "stop")] * 3)
+    with pytest.raises(JudgeVerdictError, match="no readable verdict .* in 3 calls"):
+        await judge_instruction(judge, "content", ["I0", "I1"], "OUT", {})  # type: ignore[arg-type]
+    assert len(judge.requests) == 3
+
+    # a context-length error is not retried, even if its text holds a verdict
+    judge = _ScriptedFollowBenchJudge([("['YES'] context too long", "model_length")])
+    with pytest.raises(JudgeVerdictError, match="context is too small"):
+        await judge_instruction(judge, "content", ["I0", "I1"], "OUT", {})  # type: ignore[arg-type]
+    assert len(judge.requests) == 1
 
 
 def _followbench_sample(
@@ -3245,7 +3291,7 @@ def _followbench_sample(
     epoch: int,
     hard: float,
     soft: float,
-    satisfied: bool = True,
+    judge_calls: int = 0,
 ) -> object:
     from inspect_ai.log import EvalSample
     from inspect_ai.model import ModelOutput
@@ -3264,7 +3310,8 @@ def _followbench_sample(
                     "category": category,
                     "example_id": example_id,
                     "level": level,
-                    "satisfied": [int(hard), soft] if satisfied else None,
+                    "satisfied": [int(hard), soft],
+                    **({"judge_calls": [{}] * judge_calls} if judge_calls else {}),
                 },
             )
         },
@@ -3279,7 +3326,7 @@ def test_followbench_metrics_average_categories_then_levels() -> None:
 
     # two groups per category; satisfied: content group 1 at levels 1-3 (and
     # half of level 4's constraints), example group 2 at level 1; content
-    # group 2 level 5 had no verdict
+    # group 2 level 5's verdict needed a follow-up turn
     def values(category: str, group: int, level: int) -> tuple[float, float]:
         if category == "content" and group == 1 and level <= 3:
             return 1.0, 1.0
@@ -3298,7 +3345,7 @@ def test_followbench_metrics_average_categories_then_levels() -> None:
                     level,
                     r,
                     *(values(c, g, level) if r == 1 else (0.0, 0.0)),
-                    satisfied=not (c == "content" and g == 2 and level == 5),
+                    judge_calls=2 if (c, g, level) == ("content", 2, 5) else 1,
                 )
                 for r in range(1, repeats + 1)
             ]
@@ -3322,7 +3369,7 @@ def test_followbench_metrics_average_categories_then_levels() -> None:
     # CSL: content groups 3 and 0, example groups 0 and 1, others 0
     assert metrics["csl"]["mean"] == pytest.approx((1.5 + 0.5) / 6)
     assert "per_repeat" not in metrics["hsr"]
-    assert extra == {"n_no_verdict": 1}
+    assert extra == {"n_retried": 1}
 
     # repeat 2 satisfies nothing: each repeat's value, pooled as their mean
     metrics, extra = followbench_metrics(_CTX, problems(2), 2)  # type: ignore[arg-type]
@@ -3330,7 +3377,7 @@ def test_followbench_metrics_average_categories_then_levels() -> None:
     assert metrics["hsr"]["mean"] == pytest.approx(1 / 30)
     assert metrics["csl"]["per_repeat"] == [pytest.approx(1 / 3), 0.0]
     assert metrics["csl"]["mean"] == pytest.approx(1 / 6)
-    assert extra == {"n_no_verdict": 2}
+    assert extra == {"n_retried": 2}
 
 
 def _followbench_files(root: Path, swap: bool = False) -> None:

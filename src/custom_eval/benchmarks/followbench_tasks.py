@@ -12,12 +12,19 @@ from custom_eval.benchmarks._common import (
     score_metrics,
 )
 from custom_eval.download import DataSpec
-from custom_eval.judge import JUDGE_ROLE
+from custom_eval.judge import JUDGE_ROLE, no_thinking_switch
 from custom_eval.stats import average, stratified_stderr
 from inspect_ai import Task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.log import EvalSample
-from inspect_ai.model import ChatMessageUser, GenerateConfig, Model, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageUser,
+    GenerateConfig,
+    Model,
+    get_model,
+)
 from inspect_ai.scorer import Score, Scorer, Target, scorer
 from inspect_ai.solver import TaskState
 
@@ -95,7 +102,13 @@ NOT_SATISFIED = ("NO", "PARTIAL", "MAYBE", "UNKNOWN", "N/A")
 
 JUDGE_CONFIG = GenerateConfig(temperature=0.0, max_tokens=1024)
 """The judge's request parameters (official `llm_eval.py`: `temperature=0.0`,
-`--max_tokens 1024`); nothing else is sent."""
+`--max_tokens 1024`; user decision 2027-01-02). Requests add only the judge's
+thinking-off switch (`custom_eval.judge.NO_THINKING`)."""
+
+JUDGE_RETRIES = 2
+"""Follow-up turns after a judge reply without a readable verdict, before the
+sample errors (user decision 2027-01-02; upstream scores such a reply -1, to be
+fixed by hand)."""
 
 
 def evaluation_prompt(
@@ -146,6 +159,29 @@ def evaluation_prompt(
         f"Instruction + {level} constraints# satisfies each constraint.\n3) In the "
         f"final line, only output a Python LIST with {level} elements ('YES' or "
         "'NO') indicating whether the answer satisfies each constraint."
+    )
+
+
+def follow_up(level: int) -> str:
+    """The follow-up turn after a judge reply without a readable verdict.
+
+    Step 3 of the official prompt without its number (user decision
+    2027-01-02).
+
+    Args:
+        level: The judged instruction's level (its number of constraints).
+
+    Returns:
+        The request to end with only the Python list of YES/NO.
+    """
+    if level == 1:
+        return (
+            "In the final line, only output a Python LIST with 1 element ('YES' or "
+            "'NO') indicating whether the answer satisfies the 1 added constraint."
+        )
+    return (
+        f"In the final line, only output a Python LIST with {level} elements ('YES' "
+        "or 'NO') indicating whether the answer satisfies each constraint."
     )
 
 
@@ -250,14 +286,24 @@ def is_rule_based(category: str, row: dict[str, Any]) -> bool:
     )
 
 
+class JudgeVerdictError(RuntimeError):
+    """The judge gave no readable verdict, so the sample errors (and is retried)."""
+
+
 async def judge_instruction(
-    judge: Model, category: str, evolve_instructions: list[str], answer: str
-) -> tuple[tuple[int, float] | None, dict[str, Any]]:
+    judge: Model,
+    category: str,
+    evolve_instructions: list[str],
+    answer: str,
+    switch: dict[str, Any],
+) -> tuple[tuple[int, float], list[dict[str, Any]]]:
     """Ask the judge whether an output satisfies each constraint of its instruction.
 
-    One user message (`evaluation_prompt`), no system message, `JUDGE_CONFIG`.
-    A context-length error (stop reason `model_length`, whose text is the
-    server's error message) is a reply without a verdict.
+    The first request is one user message (`evaluation_prompt`), no system
+    message. A reply without a readable verdict (`parse_verdict`) stays in the
+    conversation, followed by `follow_up`, up to `JUDGE_RETRIES` times; each
+    reply is read alone. Every request carries `JUDGE_CONFIG` and the judge's
+    thinking-off `switch`.
 
     Args:
         judge: The judge model (connected without the config's sampling).
@@ -265,22 +311,49 @@ async def judge_instruction(
         evolve_instructions: The group's instructions from level 0 to the row's
             level.
         answer: The judged output.
+        switch: Request-body keys that turn the judge's thinking off.
 
     Returns:
-        The verdict (`parse_verdict`), and its record: `judge_output` and
-        `judge_stop_reason`.
+        The verdict, and one record per call: `judge_output`,
+        `judge_stop_reason` and `verdict` (None if unreadable).
+
+    Raises:
+        JudgeVerdictError: If no reply has a readable verdict, or a request
+            exceeds the judge's context (stop reason `model_length`, whose text
+            is the server's error message), which a retry cannot fix.
     """
+    level = len(evolve_instructions) - 1
+    config = JUDGE_CONFIG.merge(GenerateConfig(extra_body=switch))
     prompt = evaluation_prompt(category, evolve_instructions, answer)
-    reply = await judge.generate([ChatMessageUser(content=prompt)], config=JUDGE_CONFIG)
-    verdict = (
-        None
-        if reply.stop_reason == "model_length"
-        else parse_verdict(reply.completion, len(evolve_instructions) - 1)
+    messages: list[ChatMessage] = [ChatMessageUser(content=prompt)]
+    calls: list[dict[str, Any]] = []
+    for attempt in range(JUDGE_RETRIES + 1):
+        if attempt > 0:
+            messages += [
+                ChatMessageAssistant(content=calls[-1]["judge_output"]),
+                ChatMessageUser(content=follow_up(level)),
+            ]
+        reply = await judge.generate(messages, config=config)
+        if reply.stop_reason == "model_length":
+            raise JudgeVerdictError(
+                f"The judge's context is too small for this {category} level "
+                f"{level} output: {reply.completion[:300]!r}"
+            )
+        verdict = parse_verdict(reply.completion, level)
+        calls.append(
+            {
+                "judge_output": reply.completion,
+                "judge_stop_reason": reply.stop_reason,
+                "verdict": None if verdict is None else list(verdict),
+            }
+        )
+        if verdict is not None:
+            return verdict, calls
+    raise JudgeVerdictError(
+        f"The judge gave no readable verdict for a {category} level {level} output "
+        f"in {JUDGE_RETRIES + 1} calls; the last reply ends "
+        f"{calls[-1]['judge_output'][-300:]!r}"
     )
-    return verdict, {
-        "judge_output": reply.completion,
-        "judge_stop_reason": reply.stop_reason,
-    }
 
 
 @scorer(metrics=score_metrics(("hard", "soft")))
@@ -290,13 +363,14 @@ def followbench_check() -> Scorer:
     The output is the final output with the reasoning excluded, stripped.
     Rule-based rows run `rule_check` in a score worker; the others ask the
     run's judge (model role `JUDGE_ROLE`, connected without the config's
-    sampling; `judge_instruction`). `Score.value["hard"]` is 1 if every
-    constraint is satisfied, `["soft"]` the share satisfied (a rule check gives
-    both its one verdict); a judge reply without a verdict gives 0 and
-    0. `Score.metadata` holds the row's `category`, `example_id`, `level` and
-    `method` (`rule` or `judge`), `satisfied` (the verdict, None without one)
-    and, for the judge, its reply. HSR, SSR and CSL are computed over all
-    samples (`followbench_metrics`).
+    sampling, thinking off; `judge_instruction`), which errors the sample
+    (`JudgeVerdictError`) if no reply has a readable verdict.
+    `Score.value["hard"]` is 1 if every constraint is satisfied, `["soft"]` the
+    share satisfied (a rule check gives both its one verdict).
+    `Score.metadata` holds the row's `category`, `example_id`, `level` and
+    `method` (`rule` or `judge`), `satisfied` (the verdict) and, for the judge,
+    `judge_calls` (every call). HSR, SSR and CSL are computed over all samples
+    (`followbench_metrics`).
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -321,17 +395,18 @@ def followbench_check() -> Scorer:
                 None,
                 None,
             )
-            verdict: tuple[int, float] | None = (int(satisfied), float(satisfied))
+            verdict = (int(satisfied), float(satisfied))
             record["method"] = "rule"
         else:
             judge = get_model(role=JUDGE_ROLE, required=True)
-            verdict, reply = await judge_instruction(
-                judge, meta["category"], meta["evolve_instructions"], response
+            switch = no_thinking_switch(judge.name, [NAME])
+            verdict, calls = await judge_instruction(
+                judge, meta["category"], meta["evolve_instructions"], response, switch
             )
             record["method"] = "judge"
-            record.update(reply)
-        record["satisfied"] = list(verdict) if verdict is not None else None
-        hard, soft = verdict if verdict is not None else (0, 0.0)
+            record["judge_calls"] = calls
+        record["satisfied"] = list(verdict)
+        hard, soft = verdict
         return Score(
             value={"hard": float(hard), "soft": soft},
             answer=response,
@@ -451,8 +526,8 @@ def followbench_metrics(
 
     Returns:
         The metric entries (`score`, `hsr`, `ssr`, `csl`, `hsr_l<n>`,
-        `ssr_l<n>`, `hsr_<category>`, `ssr_<category>`), and `n_no_verdict`
-        (judge replies without a verdict).
+        `ssr_l<n>`, `hsr_<category>`, `ssr_<category>`), and `n_retried`
+        (judged outputs whose verdict needed a follow-up turn).
     """
     metrics: dict[str, dict[str, Any]] = {}
     for key, strata in _headline_strata(problems, None).items():
@@ -472,12 +547,13 @@ def followbench_metrics(
             metrics[f"{name}_{category}"] = _entry(
                 [(1 / len(LEVELS), rates[(category, level)]) for level in LEVELS]
             )
-    n_no_verdict = sum(
-        _score(s).metadata["satisfied"] is None  # type: ignore[index]
-        for problem in problems
-        for s in problem
-    )
-    return metrics, {"n_no_verdict": n_no_verdict}
+    n_retried = 0
+    for problem in problems:
+        for sample in problem:
+            meta = _score(sample).metadata
+            assert meta is not None
+            n_retried += "judge_calls" in meta and len(meta["judge_calls"]) > 1
+    return metrics, {"n_retried": n_retried}
 
 
 def _read_category(ctx: BuildContext, category: str) -> list[dict[str, Any]]:
@@ -566,7 +642,7 @@ BENCHMARKS = [
         instruction_level=False,
         has_format=False,
         judge="official",
-        judge_no_thinking=False,
+        judge_no_thinking=True,
         aggregate=followbench_metrics,
         submission=None,
         table="followbench",

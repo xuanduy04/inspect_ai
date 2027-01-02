@@ -224,9 +224,9 @@ printed at the start:
 - `results_metadata.jsonl`: per benchmark, every metric's `mean` and clustered
   `stderr` (with repeats: `per_repeat` and, for accuracy, `pass@k`),
   `format_rate`, `truncation_rate`, `mean_output_tokens`, counts and the log
-  path. Judged benchmarks add `n_no_verdict`; `followbench` adds HSR and SSR
-  per level (`hsr_l1` ..) and per category (`hsr_content` ..), and `csl`;
-  `vmlu` adds `submission` and `n_no_answer`.
+  path. Judged benchmarks add `n_no_verdict`, except `followbench`, which adds
+  `n_retried`, HSR and SSR per level (`hsr_l1` ..) and per category
+  (`hsr_content` ..), and `csl`; `vmlu` adds `submission` and `n_no_answer`.
 - `output_raw/<benchmark>.jsonl`: one line per generation (repeat 1 of every
   problem in dataset order, then repeat 2, ...): messages, output, reasoning,
   stop reason, usage, answer, scores and the full judgement (judge calls
@@ -275,8 +275,8 @@ proprietary judges.
   label); the Score is the official length-controlled win rate. The judge's
   thinking must be off: the switch is looked up by its model name in
   `NO_THINKING` (`src/custom_eval/judge.py`), and a judge not listed stops the
-  run before anything is generated. To add one, add its name and the keys its
-  chat template reads.
+  run before anything is generated (also for `followbench`). To add one, add
+  its name and the keys its chat template reads.
 - `arena_hard_v01`: Arena-Hard-Auto v0.1's official judging: two games per
   prompt (both orders), `temperature: 0`, `max_tokens: 4096`, a `[[A>B]]`-style
   label with one follow-up turn if missing; `>>` counts 3 battles; the Score
@@ -295,18 +295,20 @@ proprietary judges.
   one user message with the instruction's evolution (the initial instruction,
   then the instruction at each level up to yours), your output and the request
   to end with a Python list of YES/NO, one per added constraint; `temperature:
-  0`, `max_tokens: 1024`, no system message. The reply's last line is read:
-  at level 1, `YES` (else `NO`) anywhere in it; above, a list of one `YES` or
-  `NO` (`PARTIAL`, `MAYBE`, `UNKNOWN`, `N/A` count as NO) per constraint. A
-  reply without one counts as no constraint satisfied (upstream leaves it to
-  be fixed by hand). HSR: outputs satisfying all their constraints; SSR:
-  constraints satisfied (a rule check gives one verdict for both); each per
-  category and level, averaged over the 6 categories at each level, then over
-  the 5 levels (the paper's Table 2). The Score is (HSR + SSR) / 2. CSL: the
-  levels satisfied in a row from level 1, averaged over each category's
-  instructions, then over the categories. A thinking judge spends the 1,024
-  tokens on reasoning too; `n_no_verdict` counts the replies left without a
-  verdict.
+  0`, `max_tokens: 1024`, the judge's thinking off (as for `alpaca_eval2`), no
+  system message. The reply's last line is read: at level 1, `YES` (else
+  `NO`) anywhere in it; above, a list of one `YES` or `NO` (`PARTIAL`,
+  `MAYBE`, `UNKNOWN`, `N/A` count as NO) per constraint. A reply without one
+  stays in the conversation and the prompt's step 3 follows (`In the final
+  line, only output a Python LIST ...`), at most twice; if no reply has one,
+  or the judge's context is too small, the sample errors (Inspect retries it,
+  then the benchmark fails: resume it). `n_retried` counts the outputs whose
+  verdict needed a follow-up. HSR: outputs satisfying all their constraints;
+  SSR: constraints satisfied (a rule check gives one verdict for both); each
+  per category and level, then the 6 categories (Example included) averaged
+  at each level, then the 5 levels (the paper's Table 2). The Score is (HSR +
+  SSR) / 2. CSL: the levels satisfied in a row from level 1, averaged over
+  each category's instructions, then over the categories.
 
 `alpaca_eval2`, `arena_hard_v01`, `infobench` and `followbench` send only their
 official parameters, not `judge.sampling`.
