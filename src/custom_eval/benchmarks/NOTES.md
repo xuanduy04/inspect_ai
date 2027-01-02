@@ -30,7 +30,8 @@ User decisions:
   (150 of 328 HumanEval, 667 of 4,056 MBPP+ real outputs); EvalPlus's
   `sanitize` would keep the defining block.
 - Code execution: `local` sandbox, `sys.executable`, LiveCodeBench's
-  `reliability_guard` first (`src/custom_eval/_pyexec.py`). A program passes
+  `reliability_guard` first (`src/custom_eval/_pyexec.py`; not `codeforces`;
+  a copy in `code_contests`; see their entries). A program passes
   only if it prints a random token at the end, so an early `exit()` never
   passes. HumanEval/MBPP and their plus versions run as `exec(code, {})`
   without `__name__` (2026-11-25), as human-eval and EvalPlus do, so a model's
@@ -260,6 +261,53 @@ Verified 2026-11-26: both sets equal the official release rows; o4-mini (low)
 leaderboard generations re-graded: same verdict as official on 875/880 and
 1,049/1,055, every difference an official "Time Limit Exceeded" passing here.
 Solutions near the 6 s limit flip with machine load.
+
+### codeforces
+`open-r1/codeforces` `verifiable-prompts` test split, `language == "python"`
+rows: 422 problems (Aug 2024 to Feb 2025, 63 contests), all `stdio`, none
+interactive; id = `id` (`2063/A`). Tests: `official_tests` (2,110), then the
+problem's rows of `generated_tests/test_cases_<contest>.parquet` (9,255; 401
+problems; the other 21 have complete official tests); 45 problems have a
+checker. Code: `code_tasks.py`, `_vendor/codeforces/`.
+
+User decisions (2027-01-02):
+- The Python `verifiable` test split; official + generated tests, fetched by
+  `hfd.sh` like the other datasets (63 files listed in `CODEFORCES_CONTESTS`).
+- User message: Open-R1's Python `prompt` verbatim minus its `Put your final
+  solution within a single code block: ```python ...``` ` paragraph (the one
+  that works with the example config's code prompt; the build fails if it is
+  not found once).
+- Grading and limits as Open-R1's code: `score_submission` with `pass_fail`
+  (tests in order, stop at the first failure; all must pass), each test
+  through piston's `run` script (vendored): the problem's `time_limit` per
+  test (wall clock, `timeout`), `memory_limit` as `ulimit -v`, stack
+  unlimited, `\r` and empty lines removed, whitespace and whole-word yes/no
+  normalized before `diff -b`, else `checker.py` (10 s, prints 1 or 100);
+  piston's hard limit time_limit + 10 s.
+- No `reliability_guard` (the suite-wide rule's exception): measured, the
+  guard's numpy import fails under 2028/F's 32 MB limit (even `print(7)`
+  fails), without it a solution's `import numpy` crashes, and it adds 50 to
+  85 ms per test against 1 s limits.
+
+Chosen (**unreviewed**): the name; the suite's extraction, not Open-R1's
+(last ```` ```python ```` block, else nothing); CPython = `sys.executable`
+(Open-R1: piston's `python3`); each problem's tests written at build time to a
+temporary parquet, one test per row group (a contest's generated tests are one
+row group; build about 84 s, 4.7 GB); the build fails if a problem's
+generated-test count differs from `generated_tests`.
+
+Deviations: the user's system prompt and sampling; no piston isolation (the
+local sandbox runs the solution directly); wall-clock limits flip
+near-limit solutions with machine load (as LCB).
+
+Verified 2027-01-02 on the real files: 422 samples, 11,365 tests, no format
+instruction left; on 2063/A a correct solution passes 30/30 (also with
+`exit()`, a `__main__` block, `import numpy`), wrong output, an infinite
+loop (TLE at 1.0 s), a crash and empty code fail; gold-output lookups pass
+all tests of 6 checker and 6 diff problems, `print(-1)` fails 3 checker
+problems. CLI on a mock server (2 repeats): 844 requests, each exactly [system,
+user] with no format instruction, seeds 0 and 1; only the one correct answer
+(2063/A, both repeats) passed; exit 0. Not run: real model outputs.
 
 ### code_contests, code_contests_valid
 `deepmind/code_contests` (DeepMind's release on the Hub): test 165, valid

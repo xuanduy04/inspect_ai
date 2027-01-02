@@ -239,6 +239,115 @@ def test_lcb_prompt_has_no_delimiter_instruction() -> None:
     assert "class Solution: pass" in lcb_prompt("Q", "class Solution: pass")
 
 
+CF_PROMPT = (
+    "You are an expert competitive programmer.\n\n"
+    "Put your final solution within a single code block:\n```python\n"
+    "<your code here>\n```\n\nExecution time limit: 1.0 seconds\n"
+)
+
+
+def test_codeforces_prompt_drops_the_format_instruction() -> None:
+    from custom_eval.benchmarks.code_tasks import codeforces_prompt
+
+    assert codeforces_prompt(CF_PROMPT) == (
+        "You are an expert competitive programmer.\n\n"
+        "Execution time limit: 1.0 seconds\n"
+    )
+    with pytest.raises(ValueError):
+        codeforces_prompt("no instruction")
+
+
+def test_codeforces_builds_and_grades_with_official_then_generated_tests(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from custom_eval.benchmarks import BENCHMARKS
+
+    def row(pid: str, language: str, checker: str | None, n_gen: int) -> dict:
+        return {
+            "id": pid,
+            "contest_id": "2063",
+            "language": language,
+            "prompt": CF_PROMPT + pid,
+            "time_limit": 1.0,
+            "memory_limit": 256.0,
+            "input_mode": "stdio",
+            "interaction_format": None,
+            "generated_checker": checker,
+            "official_tests": [{"input": "1 2\r\n", "output": "3\r\n"}],
+            "generated_tests": n_gen,
+            "rating": 800,
+        }
+
+    # B accepts any output that starts with the sum (a checker, as for
+    # problems with several correct answers)
+    checker = (
+        "import sys\n"
+        "i, c, s = (open(p).read().split() for p in sys.argv[1:4])\n"
+        "print(1 if s[:1] == c[:1] else 0)\n"
+    )
+    rows = [
+        row("2063/A", "python", None, 2),
+        row("2063/A", "cpp", None, 2),
+        row("2063/B", "python", checker, 0),
+    ]
+    root = tmp_path / "open-r1/codeforces"
+    (root / "verifiable-prompts").mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(rows), root / "verifiable-prompts/test-0.parquet"
+    )
+    (root / "generated_tests").mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"problem_id": "2063/A", "input": "5 5\n", "output": "10\n"},
+                {"problem_id": "2063/A", "input": "2 -7\n", "output": "-5\n"},
+            ]
+        ),
+        root / "generated_tests/test_cases_2063.parquet",
+    )
+    task = BENCHMARKS["codeforces"].build(BuildContext(tmp_path, None))
+    samples = list(task.dataset)
+    assert [s.id for s in samples] == ["2063/A", "2063/B"]
+    assert [s.metadata["n_tests"] for s in samples] == [3, 1]
+    assert "single code block" not in str(samples[0].input)
+
+    def grade(sample_index: int, code: str) -> dict:
+        (tmp_path / "solution.py").write_text(code)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "custom_eval._vendor.codeforces.check",
+                samples[sample_index].metadata["problem_path"],
+                "solution.py",
+                "result.json",
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        return json.loads((tmp_path / "result.json").read_text())
+
+    add = "a, b = map(int, input().split())\nprint(a + b)\n"
+    assert grade(0, add)["passed"]
+    assert grade(0, add + "exit()\n")["passed"]
+    wrong = grade(0, "a, b = map(int, input().split())\nprint(abs(a + b))\n")
+    assert (wrong["passed"], wrong["tests_passed"], wrong["failure"]["test"]) == (
+        False,
+        2,
+        2,
+    )
+    assert not grade(0, "while True:\n    pass\n")["passed"]
+    assert not grade(0, "")["passed"]
+    assert grade(1, add.replace("print(a + b)", "print(a + b, 'extra')"))["passed"]
+    assert not grade(1, "print(4)\n")["passed"]
+
+
 @pytest.mark.parametrize(
     "output,expected,match",
     [
