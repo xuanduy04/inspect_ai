@@ -10,6 +10,7 @@ upstream LICENSE. Fetched 2026-11-23.
 | `ifeval/` | google-research/google-research `master`, `instruction_following_eval/` (Apache-2.0) | `instructions.py`, `instructions_registry.py`, `instructions_util.py` | see below |
 | `ifbench/` | allenai/IFBench `main`, `ifbench/` (Apache-2.0) | `instructions.py`, `classic_instructions.py`, `instructions_registry.py`, `instructions_util.py` | see below |
 | `followbench/` | YJiangcm/FollowBench `master`, `code/` (Apache-2.0), fetched 2027-01-02 | `rule_based_evaluation.py` | only the rule checks (`contain_word` .. `check_match`), verbatim; the file readers and writers and their imports are left out |
+| `bigcodebench/` | bigcode-project/bigcodebench 0.2.5 sdist from PyPI (Apache-2.0), fetched 2027-01-02 | `bigcodebench/eval/utils.py` and `bigcodebench/eval/__init__.py` -> `check.py` | all of `utils.py` and `unsafe_execute` / `untrusted_check` with their status constants, unchanged, joined into one script run by the BigCodeBench environment's Python; new `main` calls `untrusted_check` with `evaluate.py`'s limits (see its header) |
 | `nltk_data/` | nltk/nltk_data `gh-pages` (Apache-2.0) | English parts of `punkt_tab`, `stopwords`, `averaged_perceptron_tagger_eng` | only the English files are kept |
 
 Changes to the IFEval / IFBench code (nothing that alters a verdict):

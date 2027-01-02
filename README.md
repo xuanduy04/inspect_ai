@@ -79,6 +79,7 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `mbpp` | 500 | MBPP, full test split | pass@1 |
 | `mbpp_plus` | 378 | MBPP+ (EvalPlus) | pass@1 |
 | `lcb_v5`, `lcb_v6` | 880, 1055 | LiveCodeBench, whole release v5 / v6 | pass@1 |
+| `bigcodebench_instruct` | 1,140 | BigCodeBench-Instruct (full set, v0.1.4), official prompt and runner | pass@1 |
 | `ifeval` | 541 | IFEval | prompt-level strict |
 | `ifbench` | 300 | IFBench | prompt-level loose |
 | `infobench` | 500 | InFoBench (Easy and Hard Sets), 2,250 decomposed questions, official judging | DRFR |
@@ -90,7 +91,8 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `arena_hard_v01` | 500 | Arena-Hard-Auto v0.1 vs GPT-4-0314, official judging | win rate |
 
 `infobench`, `followbench` and the last three need an LLM judge (see
-[LLM judge](#llm-judge)).
+[LLM judge](#llm-judge)); `bigcodebench_instruct` needs its own Python
+environment (see [BigCodeBench environment](#bigcodebench-environment)).
 Implementation choices, deviations from the official evaluations and what was
 verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md).
 
@@ -98,7 +100,8 @@ verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmar
 
 Only the final output is judged: reasoning (`reasoning_content`, `<think>`) is
 left out, but saved in `output_raw/`. The suite adds no format instruction of
-its own; your system prompt carries it.
+its own; your system prompt carries it. The one exception is
+`bigcodebench_instruct`, whose official prompt asks for a markdown code block.
 
 | Benchmarks | User message | Answer and check |
 |---|---|---|
@@ -106,6 +109,7 @@ its own; your system prompt carries it.
 | `humaneval*` | `Complete the following Python function.` + the stub in a python fence | the last fenced code block, else the whole output; the official tests, 10 s per program (60 s for plus) |
 | `mbpp*` | `{task}\nYour code should pass these tests:\n\n{3 asserts}` | as above |
 | `lcb_*` | LiveCodeBench's prompt minus its delimiter instructions | as above; the official runner, public + private tests, 6 s per test |
+| `bigcodebench_instruct` | `Please provide a self-contained Python script that solves the following problem in a markdown code block:`, a line break, the task's `instruct_prompt`, a line break (the official prompt) | as above, placed after the task's code prompt with a `pass` body (official calibration, so the prompt's imports are there); the official runner (the task's unittest `TestCases`, 241 s per task, 30 GiB memory) in the BigCodeBench environment |
 | `ifeval`, `ifbench` | the prompt | the official checkers on the whole output (strict and loose, prompt and instruction level) |
 | `infobench` | the instruction, then a line break and the input if the row has one | the whole output, stripped; the judge answers each decomposed question YES or NO (see [LLM judge](#llm-judge)) |
 | `followbench` | the instruction | the whole output, stripped; FollowBench's shipped rule checks (350 instructions), else the judge answers YES or NO for each added constraint (470; see [LLM judge](#llm-judge)) |
@@ -171,6 +175,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `repeats` | no (1) | Generations per problem: `default` for every benchmark not listed (1 without it), `benchmark: n` for benchmarks in `benchmarks`. |
 | `sampling` | no | Request parameters; absent keys are not sent. `temperature`, `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`, `stop` are standard; others (`top_k`, `chat_template_kwargs`, ...) go in the request body as is. |
 | `judge` | for judged benchmarks | `url`, `model`, `sampling` of the judge (see [LLM judge](#llm-judge)). |
+| `bigcodebench_python` | for `bigcodebench_instruct` | Python of the BigCodeBench environment (see [BigCodeBench environment](#bigcodebench-environment)). |
 
 ## Dataset files
 
@@ -187,6 +192,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `humaneval_plus` | `evalplus/humanevalplus` | `data/*.parquet` |
 | `mbpp` | `google-research-datasets/mbpp` | `full/test-*.parquet` |
 | `mbpp_plus` | `evalplus/mbppplus` | `data/*.parquet` |
+| `bigcodebench_instruct` | `bigcode/bigcodebench` | `data/v0.1.4-*.parquet` |
 | `lcb_v5`, `lcb_v6` | `lighteval/code_generation_lite` | `v1/` .. `v5/` (4.2 GB), `v1/` .. `v6/` (4.3 GB); the whole repository is over 100 GB |
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` |
@@ -212,6 +218,29 @@ python examples/custom_eval/prepare_vmlu.py vmlu_mqa_v1.5.zip --data-dir <data_d
 The script needs only Python, checks each file's sha256, and writes the files
 unchanged. A run whose VMLU files are missing stops (exit 2) and prints this
 command.
+
+## BigCodeBench environment
+
+BigCodeBench's tests import 62 libraries (pandas, matplotlib, seaborn, scikit-learn,
+TensorFlow, Django, ...) at the versions its official evaluation pins, which install
+only on Python 3.10. They run in a separate environment, built once on a machine with
+internet (PyPI and GitHub) and a C compiler:
+
+```bash
+bash examples/custom_eval/build_bigcodebench_env.sh /opt/bigcodebench-env
+```
+
+The script fetches a standalone Python 3.10 with `uv` (installed with pip if
+missing), installs `examples/custom_eval/bigcodebench-requirements-eval.txt` (a copy
+of bigcodebench 0.2.5's `requirements-eval.txt`) and the NLTK data the tasks load,
+all inside the folder, then prints the line to put in the config:
+
+```yaml
+bigcodebench_python: /opt/bigcodebench-env/venv/bin/python
+```
+
+Do not move the folder afterwards. A run checks that this Python imports the main
+libraries before anything is generated, else it stops (exit 2).
 
 ## Outputs
 
@@ -244,7 +273,7 @@ custom-eval run.yaml --resume /results/prompt-a-qwen-qwen3-8b-20261125-14_30_05
 
 Finished benchmarks are reused; failed or interrupted ones keep their
 completed samples and generate the rest; the results files are rewritten. You
-may change `url`, `data_dir` and the worker counts. Changing the model (as
+may change `url`, `data_dir`, `bigcodebench_python` and the worker counts. Changing the model (as
 served), the system prompts, `benchmarks`, `repeats`, `sampling` or `judge` is
 refused: start a new run.
 
@@ -335,6 +364,6 @@ per-sample means, and a `submission` for officially scored sets (see
 | `src/custom_eval/` | the suite: CLI, config, model access, results |
 | `src/custom_eval/benchmarks/` | the benchmarks and `NOTES.md` |
 | `src/custom_eval/_vendor/` | shipped checker code and NLTK data |
-| `examples/custom_eval/` | example config and `prepare_vmlu.py` |
+| `examples/custom_eval/` | example config, `prepare_vmlu.py`, `build_bigcodebench_env.sh` |
 | `tests/custom_eval/` | the suite's tests |
 | `src/inspect_ai/`, `docs/`, `design/` | Inspect AI (upstream) |

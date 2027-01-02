@@ -1,6 +1,7 @@
 import json
 import secrets
 import sys
+from pathlib import Path
 
 from custom_eval._score_pool import score_slots
 from inspect_ai.util import sandbox
@@ -17,6 +18,17 @@ LCB_TEST_TIMEOUT_S = 6
 
 LCB_TIMEOUT_MARGIN_S = 60
 """Slack over the LiveCodeBench runner's own global timeout before the process is killed."""
+
+BIGCODEBENCH_TIMEOUT_S = 242
+"""Longest a BigCodeBench check can take before its own kill: the official
+runner's 241 s for the test suite plus its 1 s join slack."""
+
+BIGCODEBENCH_TIMEOUT_MARGIN_S = 60
+"""Slack over `BIGCODEBENCH_TIMEOUT_S` before the runner process is killed
+(interpreter and library start-up, the runner's own clean-up)."""
+
+BIGCODEBENCH_CHECK = Path(__file__).parents[1] / "_vendor" / "bigcodebench" / "check.py"
+"""The vendored BigCodeBench runner, run by the BigCodeBench environment's Python."""
 
 MAX_DETAIL_CHARS = 2000
 """Truncation for stderr / error text kept in score metadata."""
@@ -143,4 +155,66 @@ async def run_lcb(
         "error_message": str(metadata["error_message"])[:MAX_DETAIL_CHARS]
         if "error_message" in metadata
         else None,
+    }
+
+
+async def run_bigcodebench(
+    python: str, test_path: str, entry_point: str, solution: str
+) -> tuple[bool, dict[str, object]]:
+    """Grade a BigCodeBench solution with the vendored official runner, holding a scoring slot.
+
+    The runner runs in the local sandbox with the BigCodeBench environment's
+    Python (`-I`, so the suite's environment variables and paths do not leak
+    in).
+
+    Args:
+        python: The BigCodeBench environment's Python (`bigcodebench_python`).
+        test_path: File holding the task's `test` (its `TestCases` class).
+        entry_point: The task's function name.
+        solution: The program to test (calibrated: the code prompt, `pass`,
+            then the extracted code).
+
+    Returns:
+        (passed, details for score metadata).
+    """
+    await sandbox().write_file("solution.py", solution)
+    try:
+        async with score_slots():
+            result = await sandbox().exec(
+                [
+                    python,
+                    "-I",
+                    str(BIGCODEBENCH_CHECK),
+                    test_path,
+                    entry_point,
+                    "solution.py",
+                    "result.json",
+                ],
+                timeout=BIGCODEBENCH_TIMEOUT_S + BIGCODEBENCH_TIMEOUT_MARGIN_S,
+                timeout_retry=False,
+            )
+    except TimeoutError:
+        return False, {"status": "runner_timeout"}
+    try:
+        output = json.loads(await sandbox().read_file("result.json"))
+    except FileNotFoundError:
+        # the runner writes its output to runner.log, not to the pipes
+        try:
+            log = await sandbox().read_file("runner.log")
+        except FileNotFoundError:
+            log = result.stderr
+        raise RuntimeError(
+            f"BigCodeBench runner wrote no result (exit {result.returncode}): "
+            f"{log[-MAX_DETAIL_CHARS:]}"
+        ) from None
+    # the runner kills its own process group once result.json is written, so
+    # its exit code is not read. bigcodebench/evaluate.py: a solution passes
+    # when its status is "pass"
+    passed = output["status"] == "pass"
+    return passed, {
+        "status": output["status"],
+        "details": {
+            name: str(trace)[-MAX_DETAIL_CHARS:]
+            for name, trace in output["details"].items()
+        },
     }

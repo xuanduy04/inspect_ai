@@ -77,3 +77,8 @@ sampling:
   max_tokens: 8192
   seed: 0
   # chat_template_kwargs: {enable_thinking: true}
+
+# Required when `benchmarks` lists bigcodebench_instruct: the Python that runs its tests, from
+#   bash examples/custom_eval/build_bigcodebench_env.sh <env_dir>
+# (a Python 3.10 env with BigCodeBench's official evaluation requirements). May change on resume.
+# bigcodebench_python: /opt/bigcodebench-env/venv/bin/python

@@ -2,6 +2,7 @@ import atexit
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from custom_eval.benchmarks._code import (
     PROGRAM_TIMEOUT_S,
     extract_code,
     has_code_block,
+    run_bigcodebench,
     run_lcb,
     run_program,
 )
@@ -23,6 +25,7 @@ from custom_eval.benchmarks._common import (
     read_rows,
     score_metrics,
 )
+from custom_eval.config import ConfigError
 from custom_eval.download import DataSpec
 from inspect_ai import Task
 from inspect_ai.dataset import MemoryDataset, Sample
@@ -42,6 +45,11 @@ LCB_V5 = DataSpec(LCB_REPO, "v5/*.parquet", include=("v5/*",))
 LCB_V6 = DataSpec(LCB_REPO, "v6/*.parquet", include=("v6/*",))
 """Problems new in each LiveCodeBench release; `release_vN` is the union of `v1` .. `vN`."""
 
+BIGCODEBENCH = DataSpec(
+    "bigcode/bigcodebench", "data/v0.1.4-*.parquet", include=("data/v0.1.4-*",)
+)
+"""BigCodeBench v0.1.4 (1,140 tasks), the version bigcodebench 0.2.5 evaluates."""
+
 CODE_METRICS = ("pass",)
 
 LCB_FORMAT_STARTER = (
@@ -55,6 +63,18 @@ LCB_FORMAT_STDIN = (
     "program runs, it reads the inputs, runs the algorithm and writes output to STDOUT."
 )
 """LiveCodeBench's stdin instruction, without its "enclose your code within delimiters as follows"."""
+
+BIGCODEBENCH_INSTRUCTION_PREFIX = (
+    "Please provide a self-contained Python script that solves the following "
+    "problem in a markdown code block:"
+)
+"""BigCodeBench's chat instruction (bigcodebench 0.2.5 `generate.py`), verbatim."""
+
+BIGCODEBENCH_IMPORT_CHECK = "import matplotlib, numpy, pandas, scipy, seaborn, sklearn"
+"""Imports `bigcodebench_python` must run before the benchmark is built."""
+
+BIGCODEBENCH_IMPORT_CHECK_TIMEOUT_S = 300
+"""Limit for that import check (a cold start of these libraries takes seconds)."""
 
 HUMANEVAL_PLUS_TEST_FIXES = {
     "HumanEval/32": (
@@ -268,6 +288,124 @@ def _mbpp_plus(ctx: BuildContext) -> Task:
     )
 
 
+def bigcodebench_prompt(instruct_prompt: str) -> str:
+    """BigCodeBench-Instruct's user message, as the official chat prompt.
+
+    bigcodebench 0.2.5 `make_raw_chat_prompt` for the instruct split without a
+    tokenizer (its OpenAI-compatible backend): the instruction, a line break,
+    the stripped `instruct_prompt` and a line break.
+    """
+    return f"{BIGCODEBENCH_INSTRUCTION_PREFIX}\n{instruct_prompt.strip()}\n"
+
+
+def bigcodebench_solution(code_prompt: str, code: str) -> str:
+    """The program BigCodeBench tests: calibrated, as bigcodebench/evaluate.py's default.
+
+    The task's code prompt (imports and signature) with a `pass` body, then the
+    extracted code, so the prompt's imports are there when the code omits them.
+    """
+    return f"{code_prompt}\n    pass\n{code}"
+
+
+def check_bigcodebench_python(python: str | None) -> str:
+    """Check the BigCodeBench environment's Python: given, runs, imports the test libraries.
+
+    Args:
+        python: `bigcodebench_python` from the config, or None if absent.
+
+    Returns:
+        The interpreter path.
+
+    Raises:
+        ConfigError: If it is absent, does not run or cannot import
+            `BIGCODEBENCH_IMPORT_CHECK`.
+    """
+    fix = (
+        "build the environment with examples/custom_eval/build_bigcodebench_env.sh "
+        "and set bigcodebench_python to the Python it prints"
+    )
+    if python is None:
+        raise ConfigError(
+            f"config.bigcodebench_python: required by bigcodebench_instruct; {fix}"
+        )
+    try:
+        result = subprocess.run(
+            [python, "-I", "-c", BIGCODEBENCH_IMPORT_CHECK],
+            capture_output=True,
+            text=True,
+            timeout=BIGCODEBENCH_IMPORT_CHECK_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise ConfigError(
+            f"config.bigcodebench_python: {python}: {ex}; {fix}"
+        ) from None
+    if result.returncode != 0:
+        raise ConfigError(
+            f"config.bigcodebench_python: {python} cannot run "
+            f"{BIGCODEBENCH_IMPORT_CHECK!r}: {result.stderr.strip()[-500:]}; {fix}"
+        )
+    return python
+
+
+@scorer(metrics=score_metrics(CODE_METRICS))
+def bigcodebench_pass(python: str) -> Scorer:
+    """Run the extracted code against the task's unittest `TestCases`, as BigCodeBench does.
+
+    The code is the last fenced code block of the final output (reasoning
+    excluded), else the whole final output; it is calibrated
+    (`bigcodebench_solution`) and graded by the vendored official runner in the
+    BigCodeBench environment. `format_followed`: whether there is a fenced code
+    block (two lines containing three backticks).
+
+    Args:
+        python: The BigCodeBench environment's Python (`bigcodebench_python`).
+    """
+
+    async def score(state: TaskState, target: Target) -> Score:
+        completion = state.output.completion
+        code = extract_code(completion)
+        meta = state.metadata
+        passed, details = await run_bigcodebench(
+            python,
+            meta["test_path"],
+            meta["entry_point"],
+            bigcodebench_solution(meta["code_prompt"], code),
+        )
+        return Score(
+            value={"pass": float(passed)},
+            answer=code,
+            metadata={"format_followed": has_code_block(completion), **details},
+        )
+
+    return score
+
+
+def _bigcodebench_instruct(ctx: BuildContext) -> Task:
+    python = check_bigcodebench_python(ctx.bigcodebench_python)
+    cache = _test_cache("bigcodebench_instruct")
+    samples: list[Sample] = []
+    for row in read_rows(BIGCODEBENCH, ctx):
+        path = cache / f"{len(samples):04d}.py"
+        path.write_text(row["test"], "utf-8")
+        samples.append(
+            Sample(
+                id=row["task_id"],
+                input=bigcodebench_prompt(row["instruct_prompt"]),
+                metadata={
+                    "code_prompt": row["code_prompt"],
+                    "entry_point": row["entry_point"],
+                    "test_path": str(path),
+                },
+            )
+        )
+    return Task(
+        name="bigcodebench_instruct",
+        dataset=MemoryDataset(samples, name="bigcodebench_instruct"),
+        scorer=bigcodebench_pass(python),
+        sandbox="local",
+    )
+
+
 def lcb_prompt(question: str, starter_code: str) -> str:
     """LiveCodeBench's generic prompt, minus its code-delimiter instructions."""
     prompt = f"### Question:\n{question}\n\n"
@@ -405,4 +543,5 @@ BENCHMARKS = [
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),
     _code_benchmark("mbpp_plus", (MBPP_PLUS,), _mbpp_plus),
     *[_lcb_benchmark(variant) for variant in LCB_VARIANTS],
+    _code_benchmark("bigcodebench_instruct", (BIGCODEBENCH,), _bigcodebench_instruct),
 ]

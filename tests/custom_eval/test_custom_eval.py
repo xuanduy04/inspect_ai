@@ -31,7 +31,7 @@ from custom_eval.results import (
     run_dir_name,
 )
 
-_CTX = BuildContext(Path("/data"), None)
+_CTX = BuildContext(Path("/data"), None, None)
 """Build context for result computations that read no dataset files."""
 
 
@@ -223,7 +223,7 @@ def test_lcb_v5_v6_build_every_problem_of_the_release(tmp_path: Path) -> None:
         path = tmp_path / "lighteval/code_generation_lite" / folder / "test.parquet"
         path.parent.mkdir(parents=True)
         pq.write_table(pa.Table.from_pylist(rows), path)
-    ctx = BuildContext(tmp_path, None)
+    ctx = BuildContext(tmp_path, None, None)
 
     release_v5 = ["v1_0", "v2_0", "v3_0", "v4_0", "v4_1", "v5_0"]
     for name, ids in (("lcb_v5", release_v5), ("lcb_v6", [*release_v5, "v6_0"])):
@@ -237,6 +237,150 @@ def test_lcb_prompt_has_no_delimiter_instruction() -> None:
     assert "delimiters" not in lcb_prompt("Q", "")
     assert "delimiters" not in lcb_prompt("Q", "class Solution: pass")
     assert "class Solution: pass" in lcb_prompt("Q", "class Solution: pass")
+
+
+def _bigcodebench_row(task_id: str) -> dict[str, str]:
+    return {
+        "task_id": task_id,
+        "complete_prompt": "import os\ndef task_func():\n    \"\"\"Doc.\"\"\"\n",
+        "instruct_prompt": "Return 1.\nYou should write self-contained code starting with:\n```\nimport os\ndef task_func():\n```",
+        "canonical_solution": "    return 1\n",
+        "code_prompt": "import os\ndef task_func():\n",
+        "test": "import unittest\nclass TestCases(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(task_func(), 1)\n",
+        "entry_point": "task_func",
+        "doc_struct": "{}",
+        "libs": "['os']",
+    }
+
+
+def test_bigcodebench_prompt_is_the_official_chat_prompt() -> None:
+    from custom_eval.benchmarks.code_tasks import bigcodebench_prompt
+
+    # make_raw_chat_prompt (instruct split, no tokenizer)
+    assert bigcodebench_prompt("\nWrite it.\n```\ndef task_func():\n```\n") == (
+        "Please provide a self-contained Python script that solves the following "
+        "problem in a markdown code block:\nWrite it.\n```\ndef task_func():\n```\n"
+    )
+
+
+def test_bigcodebench_solution_is_calibrated() -> None:
+    from custom_eval.benchmarks.code_tasks import bigcodebench_solution
+
+    # evaluate.py with calibrated=True: code_prompt + "\n    pass\n" + solution
+    assert bigcodebench_solution("import os\ndef task_func():\n", "x = 1") == (
+        "import os\ndef task_func():\n\n    pass\nx = 1"
+    )
+
+
+def test_bigcodebench_instruct_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from custom_eval.benchmarks import BENCHMARKS, code_tasks
+
+    # only the official file version is read
+    folder = tmp_path / "bigcode/bigcodebench/data"
+    folder.mkdir(parents=True)
+    rows = [_bigcodebench_row("BigCodeBench/0"), _bigcodebench_row("BigCodeBench/1")]
+    pq.write_table(pa.Table.from_pylist(rows), folder / "v0.1.4-00000-of-00001.parquet")
+    pq.write_table(
+        pa.Table.from_pylist([_bigcodebench_row("old")]),
+        folder / "v0.1.3-00000-of-00001.parquet",
+    )
+    benchmark = BENCHMARKS["bigcodebench_instruct"]
+    with pytest.raises(ConfigError, match="bigcodebench_python: required"):
+        benchmark.build(BuildContext(tmp_path, None, None))
+    monkeypatch.setattr(code_tasks, "BIGCODEBENCH_IMPORT_CHECK", "import sys")
+    task = benchmark.build(BuildContext(tmp_path, None, sys.executable))
+    samples = list(task.dataset)
+    assert [s.id for s in samples] == ["BigCodeBench/0", "BigCodeBench/1"]
+    assert samples[0].input == code_tasks.bigcodebench_prompt(rows[0]["instruct_prompt"])
+    assert samples[0].metadata is not None
+    assert samples[0].metadata["code_prompt"] == rows[0]["code_prompt"]
+    assert Path(samples[0].metadata["test_path"]).read_text("utf-8") == rows[0]["test"]
+    assert benchmark.headline == "pass" and benchmark.has_format
+
+
+def test_check_bigcodebench_python_rejects(tmp_path: Path) -> None:
+    import sys
+
+    from custom_eval.benchmarks.code_tasks import check_bigcodebench_python
+
+    with pytest.raises(ConfigError, match="required by bigcodebench_instruct"):
+        check_bigcodebench_python(None)
+    with pytest.raises(ConfigError, match="build_bigcodebench_env.sh"):
+        check_bigcodebench_python(str(tmp_path / "missing" / "python"))
+    # an interpreter without the test libraries
+    fake = tmp_path / "python"
+    fake.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'import no_such_lib'\n")
+    fake.chmod(0o755)
+    with pytest.raises(ConfigError, match="cannot run"):
+        check_bigcodebench_python(str(fake))
+
+
+def test_validate_config_bigcodebench_python() -> None:
+    config = validate_config(_config(bigcodebench_python="/env/venv/bin/python"))
+    assert config["bigcodebench_python"] == "/env/venv/bin/python"
+    with pytest.raises(ConfigError):
+        validate_config(_config(bigcodebench_python=3))
+
+
+@pytest.mark.skipif(
+    "BIGCODEBENCH_PYTHON" not in os.environ,
+    reason="set BIGCODEBENCH_PYTHON to a Python built by build_bigcodebench_env.sh",
+)
+@pytest.mark.parametrize(
+    "code,status",
+    [
+        ("def task_func():\n    return 1", "pass"),
+        ("def task_func():\n    return 2", "fail"),
+        # exit() is disabled, as officially: the TypeError fails the test
+        ("def task_func():\n    exit(0)", "fail"),
+        # the 240 s alarm raises inside the test, an error: officially "fail"
+        ("def task_func():\n    import time\n    time.sleep(300)", "fail"),
+        # a process the code leaves behind neither blocks nor outlives the runner
+        (
+            "def task_func():\n    import time\n    if os.fork() == 0:\n        time.sleep(1000)\n    return 1",
+            "pass",
+        ),
+        # the prompt's imports are there (calibration); __main__ blocks do not run
+        (
+            "def task_func():\n    return len(os.sep)\nif __name__ == '__main__':\n    raise SystemExit(1)",
+            "pass",
+        ),
+    ],
+)
+def test_bigcodebench_runner(tmp_path: Path, code: str, status: str) -> None:
+    import subprocess
+
+    from custom_eval.benchmarks._code import BIGCODEBENCH_CHECK
+    from custom_eval.benchmarks.code_tasks import bigcodebench_solution
+
+    row = _bigcodebench_row("BigCodeBench/0")
+    (tmp_path / "test.py").write_text(row["test"], "utf-8")
+    (tmp_path / "solution.py").write_text(
+        bigcodebench_solution(row["code_prompt"], code), "utf-8"
+    )
+    subprocess.run(
+        [
+            os.environ["BIGCODEBENCH_PYTHON"],
+            "-I",
+            str(BIGCODEBENCH_CHECK),
+            "test.py",
+            "task_func",
+            "solution.py",
+            "result.json",
+        ],
+        cwd=tmp_path,
+        timeout=400,
+    )
+    result = json.loads((tmp_path / "result.json").read_text("utf-8"))
+    assert result["status"] == status
+    assert (result["details"] == {}) == (status == "pass")
 
 
 def test_repeats_per_benchmark() -> None:
@@ -1098,7 +1242,7 @@ def test_math500_build_applies_extra_targets(tmp_path: Path) -> None:
         path = tmp_path / "HuggingFaceH4" / "MATH-500" / "test.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        return BuildContext(tmp_path, None)
+        return BuildContext(tmp_path, None, None)
 
     def row(unique_id: str, answer: str) -> dict[str, str]:
         return {
@@ -1137,7 +1281,7 @@ def test_minerva_math_and_olympiadbench_read_deepmaths_files(tmp_path: Path) -> 
         path = tmp_path / repo_id / "data" / "test-00000-of-00001.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist(rows), path)
-        return BuildContext(tmp_path, None)
+        return BuildContext(tmp_path, None, None)
 
     def minerva_row(idx: int, answer: str) -> dict[str, object]:
         return {
@@ -1345,7 +1489,7 @@ def test_hh_helpful_winrate_reads_single_turn_helpful_rows(tmp_path: Path) -> No
     write("helpful-online", ["\n\nHuman: q4\n\nAssistant:  "])  # no chosen response
     write("helpful-rejection-sampled", ["\n\nHuman: q5\n\nAssistant: r5"])
     write("harmless-base", ["\n\nHuman: q6\n\nAssistant: r6"])  # not read
-    task = _hh_helpful_winrate(BuildContext(tmp_path, None))
+    task = _hh_helpful_winrate(BuildContext(tmp_path, None, None))
     assert [(s.id, s.input, s.target) for s in task.dataset] == [
         ("helpful-base/0", "q1", "r1"),
         ("helpful-base/2", "q3", "r3"),
@@ -2107,7 +2251,7 @@ def test_alpaca_eval_metrics_one_and_two_repeats(tmp_path: Path) -> None:
 
     preference, len_reference, len_model, rows = _synthetic_lc_case()
     _write_gamed(tmp_path, rows)
-    ctx = BuildContext(tmp_path, None)
+    ctx = BuildContext(tmp_path, None, None)
     first = [
         _alpaca_sample(i, 1, p, lr, lm)
         for i, (p, lr, lm) in enumerate(
@@ -2163,13 +2307,13 @@ def test_alpaca_eval2_build_reads_the_reference_outputs(tmp_path: Path) -> None:
         for i in range(805)
     ]
     path.write_text(json.dumps(rows), encoding="utf-8")
-    task = _alpaca_eval2(BuildContext(tmp_path, None))
+    task = _alpaca_eval2(BuildContext(tmp_path, None, None))
     samples = list(task.dataset)
     assert len(samples) == 805
     assert (samples[7].id, samples[7].input, samples[7].target) == (7, " q7", "r7")
     path.write_text(json.dumps(rows[:10]), encoding="utf-8")
     with pytest.raises(ValueError, match="expected 805 instructions"):
-        _alpaca_eval2(BuildContext(tmp_path, None))
+        _alpaca_eval2(BuildContext(tmp_path, None, None))
 
 
 def test_arena_hard_prompts_are_the_official_ones() -> None:
@@ -2389,7 +2533,7 @@ def test_arena_hard_v01_build_joins_the_baseline(tmp_path: Path) -> None:
                 json.dumps({"uid": uid, "model": "gpt-4-0314", "messages": messages})
                 + "\n"
             )
-    samples = list(_arena_hard_v01(BuildContext(tmp_path, None)).dataset)
+    samples = list(_arena_hard_v01(BuildContext(tmp_path, None, None)).dataset)
     assert [s.id for s in samples] == uids
     assert (samples[42].input, samples[42].target) == ("P u042", "A u042")
 
@@ -2684,7 +2828,7 @@ def test_vmlu_builds_the_question_and_choices_verbatim(
     _write_vmlu(tmp_path, "test.jsonl", [question])
     monkeypatch.setitem(N_QUESTIONS, VMLU_DEV, 1)
     monkeypatch.setitem(N_QUESTIONS, VMLU_TEST, 1)
-    ctx = BuildContext(tmp_path, None)
+    ctx = BuildContext(tmp_path, None, None)
 
     dev = BENCHMARKS["vmlu_dev"].build(ctx)
     (sample,) = list(dev.dataset)
@@ -3078,7 +3222,7 @@ def test_infobench_build_reads_the_json_lines_file(tmp_path: Path) -> None:
         for i in range(500)
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    samples = list(_infobench(BuildContext(tmp_path, None)).dataset)
+    samples = list(_infobench(BuildContext(tmp_path, None, None)).dataset)
     assert [s.id for s in samples] == [f"task_{i}" for i in range(500)]
     # the instruction, a line break and the input, both verbatim
     assert samples[1].input == "Do 1. \nctx "
@@ -3089,7 +3233,7 @@ def test_infobench_build_reads_the_json_lines_file(tmp_path: Path) -> None:
     }
     path.write_text("".join(json.dumps(row) + "\n" for row in rows[:-1]))
     with pytest.raises(ValueError, match="expected 500 instructions"):
-        _infobench(BuildContext(tmp_path, None))
+        _infobench(BuildContext(tmp_path, None, None))
 
 
 def test_followbench_benchmark_and_judge_config() -> None:
@@ -3413,7 +3557,7 @@ def test_followbench_build_samples(tmp_path: Path) -> None:
     from custom_eval.benchmarks.followbench_tasks import _followbench
 
     _followbench_files(tmp_path)
-    samples = list(_followbench(BuildContext(tmp_path, None)).dataset)
+    samples = list(_followbench(BuildContext(tmp_path, None, None)).dataset)
     assert len(samples) == 820
     by_id = {s.id: s for s in samples}
     assert samples[0].id == "content/1/1" and samples[-1].id == "mixed/17/5"
@@ -3438,7 +3582,7 @@ def test_followbench_build_samples(tmp_path: Path) -> None:
     assert sum(s.metadata["rule_based"] for s in samples) == 13 * 5 + 200 + 10
     _followbench_files(tmp_path, swap=True)
     with pytest.raises(ValueError, match="expected 30 groups of levels 0..5"):
-        _followbench(BuildContext(tmp_path, None))
+        _followbench(BuildContext(tmp_path, None, None))
 
 
 def test_print_table_followbench_rows() -> None:
