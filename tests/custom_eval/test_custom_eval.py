@@ -239,6 +239,135 @@ def test_lcb_prompt_has_no_delimiter_instruction() -> None:
     assert "class Solution: pass" in lcb_prompt("Q", "class Solution: pass")
 
 
+@pytest.mark.parametrize(
+    "output,expected,match",
+    [
+        (b"1 2\n3\n", b"1\n2 3", True),
+        (b"  YES\r\n", b"yes\n", True),
+        (b"0.333333", b"0.33333333", True),
+        (b"0.3333", b"0.33333333", False),
+        (b"1e-6", b"0", True),
+        (b"+3", b"3.000001", True),
+        (b"3", b"4", False),
+        (b"abc", b"abd", False),
+        (b"1 2", b"1 2 3", False),
+        (b"", b"\n", True),
+        (b"\xc3\x84", b"\xc3\xa4", False),
+        (b"1\x0c2", b"1 2", False),
+    ],
+)
+def test_code_contests_outputs_match(
+    output: bytes, expected: bytes, match: bool
+) -> None:
+    from custom_eval._ccexec import outputs_match
+
+    assert outputs_match(output, expected) is match
+
+
+def test_code_contests_cpu_limit_is_whole_seconds() -> None:
+    from custom_eval._ccexec import cpu_limit_seconds
+
+    assert [cpu_limit_seconds(t) for t in (0.5, 1.0, 2.5, 10.0)] == [1, 1, 2, 10]
+
+
+@pytest.mark.parametrize(
+    "code,status,tests_passed",
+    [
+        ("print(sum(map(int, input().split())))", "passed", 2),
+        (
+            "a, b = map(int, input().split())\nprint(a + b)\nexit()\nprint(0)",
+            "passed",
+            2,
+        ),
+        (
+            "def main():\n    print(sum(map(int, input().split())))\n\n\n"
+            "if __name__ == '__main__':\n    main()",
+            "passed",
+            2,
+        ),
+        (
+            "a, b = map(int, input().split())\nprint(a + b if a < 5 else 0)",
+            "wrong_answer",
+            1,
+        ),
+        ("print(sum(map(int, input().split())))\nraise ValueError", "error", 0),
+        ("print(sum(map(int, input().split())))\nwhile True: pass", "killed", 0),
+        ("print(", "compile_error", 0),
+        ("x = bytearray(600 << 20)\nprint(3)", "error", 0),
+    ],
+)
+def test_code_contests_runner(
+    tmp_path: Path, code: str, status: str, tests_passed: int
+) -> None:
+    from custom_eval._ccexec import check
+
+    code_path = tmp_path / "solution.py"
+    code_path.write_text(code)
+    problem = {
+        "tests": [["1 2\n", "3\n"], ["5 6\n", "11\n"]],
+        "time_limit_s": 1.0,
+        "memory_limit_bytes": 256_000_000,
+    }
+    result = check(problem, str(code_path), tmp_path)
+    assert result["status"] == status
+    assert result["passed"] is (status == "passed")
+    assert result["tests_passed"] == tests_passed
+    assert result["n_tests"] == 2
+
+
+def test_code_contests_build(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from custom_eval.benchmarks import BENCHMARKS, BuildContext
+    from custom_eval.benchmarks.code_tasks import CODE_CONTESTS_INSTRUCTION
+
+    def tests(*pairs: tuple[str, str]) -> dict[str, list[str]]:
+        return {"input": [i for i, _ in pairs], "output": [o for _, o in pairs]}
+
+    row = {
+        "name": "1_A. P",
+        "description": "Add two numbers.",
+        "public_tests": tests(("1 2\n", "3\n")),
+        "private_tests": tests(("5 6\n", "11\n")),
+        "generated_tests": tests(("0 0\n", "0\n"), ("7 1\n", "8\n")),
+        "cf_rating": 800,
+        "cf_tags": ["math"],
+        "difficulty": 7,
+        "time_limit": {"seconds": 2, "nanos": 500000000},
+        "memory_limit_bytes": 256000000,
+        "input_file": "",
+        "output_file": "",
+        "solutions": {"language": [3], "solution": ["print(0)"]},
+    }
+    for split, name in (("test", "code_contests"), ("valid", "code_contests_valid")):
+        path = (
+            tmp_path / "deepmind/code_contests/data" / f"{split}-00000-of-00001.parquet"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist([row]), path)
+        task = BENCHMARKS[name].build(BuildContext(tmp_path, None))
+        assert task.name == name
+        [sample] = list(task.dataset)
+        assert sample.id == "1_A. P"
+        assert sample.input == f"Add two numbers.\n\n{CODE_CONTESTS_INSTRUCTION}"
+        assert sample.metadata is not None
+        assert sample.metadata["n_tests"] == 4
+        assert sample.metadata["time_limit_s"] == 2.5
+        problem = json.loads(Path(sample.metadata["problem_path"]).read_text())
+        assert problem == {
+            "tests": [
+                ["1 2\n", "3\n"],
+                ["5 6\n", "11\n"],
+                ["0 0\n", "0\n"],
+                ["7 1\n", "8\n"],
+            ],
+            "time_limit_s": 2.5,
+            "memory_limit_bytes": 256000000,
+        }
+        assert BENCHMARKS[name].label == "pass@1"
+
+
 def test_repeats_per_benchmark() -> None:
     names = ["aime24", "aime26", "math500"]
     # without `repeats`, every benchmark gets 1

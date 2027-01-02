@@ -261,6 +261,54 @@ leaderboard generations re-graded: same verdict as official on 875/880 and
 1,049/1,055, every difference an official "Time Limit Exceeded" passing here.
 Solutions near the 6 s limit flip with machine load.
 
+### code_contests, code_contests_valid
+`deepmind/code_contests` (DeepMind's release on the Hub): test 165, valid
+117, all Codeforces; id = `name`. Code: `code_tasks.py`, runner
+`src/custom_eval/_ccexec.py`, test process `src/custom_eval/_ccchild.py`.
+
+User decisions (2027-01-02):
+- Evaluate as the papers the user named do: RLEF (Gehring et al. 2025) is
+  the one on the original CodeContests (valid and test, DeepMind's harness,
+  the problems' own limits; exception, timeout and OOM are failures). ProRL
+  uses PRIME's copy, AceReason-Nemotron no CodeContests. Hence both splits.
+- Python 3 only; user message = the description verbatim, a blank line,
+  `CODE_CONTESTS_INSTRUCTION` (RLEF's prompt adds a fence instruction).
+- Official limits as DeepMind's harness sets them: CPU time = the time limit
+  in whole seconds, at least 1 (`max(1, ToInt64Seconds)`); address space =
+  memory limit + 32 MiB; file size 64 MiB; wall clock 30 x the time limit.
+
+From the official code (`execution/tester_sandboxer.cc`): `OutputsMatch`
+ported (tokens split on space, `\n`, `\t`, `\r`, `\v`, ASCII-lowercased;
+equal, or both numbers within an absolute 1e-5, integers compared as doubles);
+a syntax error fails every test; one fresh interpreter per test, the test
+input as stdin.
+
+Chosen (**unreviewed**):
+- Public tests count too (public, private, generated: `solve_example`, and
+  AlphaCode's 203.7 tests per problem include them; RLEF's text is
+  ambiguous). Tests run in that order and stop at the first failure.
+- A test fails on a non-zero exit (a memory-limit `MemoryError` included), a
+  signal (CPU or file-size limit, a crash) or the wall clock, even if the
+  output matches (deviation: the public harness compares the output anyway).
+- The program runs as `__main__` (`runpy`) after LiveCodeBench's guard without
+  its memory limits, keeping `quit`, `help` and `resource` (copied into
+  `_ccchild.py`: importing `testing_util` imports numpy, 0.4 s CPU per test).
+- The names; a problem without limits or with file I/O fails the build (none
+  in test or valid); metadata keeps `cf_rating`, `cf_tags`, `difficulty`.
+
+Deviations: Python 3.12 (`sys.executable`; the harness defaults to 3.9, RLEF
+3.10); the local sandbox and the guard instead of sandbox2's syscall policy;
+this machine's CPU speed.
+
+Quirks: multiple-answer problems are judged against the one stored output (as
+AlphaCode did), so correct solutions can fail (e.g. 1579_B); every test and
+valid problem has a time limit (RLEF says "only a few" do).
+
+Verified 2027-01-02 (partial, 100 of 287 runs): first Python 3 reference
+solutions of test problems pass 42/51 (failures: 6 multiple-answer problems,
+1 interactive, 2 CPU-limit kills); first incorrect ones fail 45/49; Inspect
+with a mock model: fenced and unfenced solutions pass all 201 / 274 tests.
+
 ## Instruction following
 
 ### ifeval, ifbench

@@ -14,6 +14,7 @@ from custom_eval.benchmarks._code import (
     PROGRAM_TIMEOUT_S,
     extract_code,
     has_code_block,
+    run_code_contests,
     run_lcb,
     run_program,
 )
@@ -41,6 +42,15 @@ LCB_V4 = DataSpec(LCB_REPO, "v4/*.parquet", include=("v4/*",))
 LCB_V5 = DataSpec(LCB_REPO, "v5/*.parquet", include=("v5/*",))
 LCB_V6 = DataSpec(LCB_REPO, "v6/*.parquet", include=("v6/*",))
 """Problems new in each LiveCodeBench release; `release_vN` is the union of `v1` .. `vN`."""
+CODE_CONTESTS_REPO = "deepmind/code_contests"
+CODE_CONTESTS_TEST = DataSpec(
+    CODE_CONTESTS_REPO, "data/test-*.parquet", include=("data/test-*.parquet",)
+)
+CODE_CONTESTS_VALID = DataSpec(
+    CODE_CONTESTS_REPO, "data/valid-*.parquet", include=("data/valid-*.parquet",)
+)
+"""CodeContests (AlphaCode's dataset) test and valid splits; the repo's train
+split (7 GB) is not fetched."""
 
 CODE_METRICS = ("pass",)
 
@@ -55,6 +65,29 @@ LCB_FORMAT_STDIN = (
     "program runs, it reads the inputs, runs the algorithm and writes output to STDOUT."
 )
 """LiveCodeBench's stdin instruction, without its "enclose your code within delimiters as follows"."""
+
+CODE_CONTESTS_INSTRUCTION = (
+    "Write a Python 3 program that reads from standard input and writes to "
+    "standard output."
+)
+"""Sentence after each CodeContests description (user decision 2027-01-02)."""
+
+CODE_CONTESTS_TEST_KINDS = ("public_tests", "private_tests", "generated_tests")
+"""CodeContests test columns a solution must pass, in the order they run."""
+
+CODE_CONTESTS_COLUMNS = (
+    "name",
+    "description",
+    *CODE_CONTESTS_TEST_KINDS,
+    "cf_rating",
+    "cf_tags",
+    "difficulty",
+    "time_limit",
+    "memory_limit_bytes",
+    "input_file",
+    "output_file",
+)
+"""CodeContests columns read (the solutions are not)."""
 
 HUMANEVAL_PLUS_TEST_FIXES = {
     "HumanEval/32": (
@@ -129,7 +162,8 @@ def code_pass(benchmark: str) -> Scorer:
     a fenced code block (two lines containing three backticks).
 
     Args:
-        benchmark: `humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus` or `lcb`.
+        benchmark: `humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus`, `lcb` or
+            `code_contests`.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -164,6 +198,10 @@ def code_pass(benchmark: str) -> Scorer:
                     code, meta["test_imports"], [_read_test(meta["test_path"])]
                 ),
                 PLUS_PROGRAM_TIMEOUT_S,
+            )
+        elif benchmark == "code_contests":
+            passed, details = await run_code_contests(
+                meta["problem_path"], meta["n_tests"], meta["time_limit_s"], code
             )
         else:
             passed, details = await run_lcb(meta["problem_path"], meta["n_tests"], code)
@@ -344,6 +382,81 @@ LCB_VARIANTS = [
 (folders `v1` .. `v5` / `v1` .. `v6`; 880 / 1055 problems)."""
 
 
+def code_contests_prompt(description: str) -> str:
+    """CodeContests user message: the description verbatim, then `CODE_CONTESTS_INSTRUCTION`."""
+    return f"{description}\n\n{CODE_CONTESTS_INSTRUCTION}"
+
+
+def _code_contests(name: str, spec: DataSpec, ctx: BuildContext) -> Task:
+    import pyarrow.parquet as pq
+
+    files = spec.files(ctx.data_dir)
+    if not files:
+        raise FileNotFoundError(
+            f"No files matching {spec.pattern!r} under {ctx.data_dir / spec.repo_id}"
+        )
+    # Tests stay on disk; the runner reads them per grading.
+    cache = _test_cache(name)
+    samples: list[Sample] = []
+    for file in files:
+        table = pq.read_table(file, columns=list(CODE_CONTESTS_COLUMNS))
+        for row in table.to_pylist():
+            samples.append(
+                _code_contests_sample(row, cache / f"{len(samples):04d}.json")
+            )
+    return Task(
+        name=name,
+        dataset=MemoryDataset(samples, name=name),
+        scorer=code_pass("code_contests"),
+        sandbox="local",
+    )
+
+
+def _code_contests_sample(row: dict[str, Any], path: Path) -> Sample:
+    """Build a CodeContests sample, writing its tests and limits to `path`.
+
+    Raises:
+        ValueError: If the problem has no time or memory limit, or reads or
+            writes a file instead of stdin/stdout (none of the test and valid
+            problems do; the official limits and I/O would then be unknown).
+    """
+    name = row["name"]
+    if row["time_limit"] is None or not row["memory_limit_bytes"]:
+        raise ValueError(f"{name}: no time or memory limit")
+    if row["input_file"] or row["output_file"]:
+        raise ValueError(f"{name}: file I/O is not supported")
+    time_limit_s = row["time_limit"]["seconds"] + row["time_limit"]["nanos"] / 1e9
+    tests = [
+        [test_input, test_output]
+        for kind in CODE_CONTESTS_TEST_KINDS
+        for test_input, test_output in zip(
+            row[kind]["input"], row[kind]["output"], strict=True
+        )
+    ]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "tests": tests,
+                "time_limit_s": time_limit_s,
+                "memory_limit_bytes": row["memory_limit_bytes"],
+            },
+            f,
+        )
+    return Sample(
+        id=name,
+        input=code_contests_prompt(row["description"]),
+        metadata={
+            "problem_path": str(path),
+            "n_tests": len(tests),
+            "time_limit_s": time_limit_s,
+            "memory_limit_bytes": row["memory_limit_bytes"],
+            "cf_rating": row["cf_rating"],
+            "cf_tags": list(row["cf_tags"]),
+            "difficulty": row["difficulty"],
+        },
+    )
+
+
 def _code_benchmark(
     name: str, data: tuple[DataSpec, ...], build: Callable[[BuildContext], Task]
 ) -> Benchmark:
@@ -405,4 +518,14 @@ BENCHMARKS = [
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),
     _code_benchmark("mbpp_plus", (MBPP_PLUS,), _mbpp_plus),
     *[_lcb_benchmark(variant) for variant in LCB_VARIANTS],
+    _code_benchmark(
+        "code_contests",
+        (CODE_CONTESTS_TEST,),
+        lambda ctx: _code_contests("code_contests", CODE_CONTESTS_TEST, ctx),
+    ),
+    _code_benchmark(
+        "code_contests_valid",
+        (CODE_CONTESTS_VALID,),
+        lambda ctx: _code_contests("code_contests_valid", CODE_CONTESTS_VALID, ctx),
+    ),
 ]

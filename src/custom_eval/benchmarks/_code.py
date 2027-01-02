@@ -2,6 +2,7 @@ import json
 import secrets
 import sys
 
+from custom_eval._ccexec import WALL_TIME_FACTOR
 from custom_eval._score_pool import score_slots
 from inspect_ai.util import sandbox
 
@@ -17,6 +18,10 @@ LCB_TEST_TIMEOUT_S = 6
 
 LCB_TIMEOUT_MARGIN_S = 60
 """Slack over the LiveCodeBench runner's own global timeout before the process is killed."""
+
+CODE_CONTESTS_TEST_MARGIN_S = 5
+"""Slack per test over a CodeContests test run's wall-clock limit, for the
+runner's kill timeout."""
 
 MAX_DETAIL_CHARS = 2000
 """Truncation for stderr / error text kept in score metadata."""
@@ -144,3 +149,59 @@ async def run_lcb(
         if "error_message" in metadata
         else None,
     }
+
+
+async def run_code_contests(
+    problem_path: str, n_tests: int, time_limit_s: float, code: str
+) -> tuple[bool, dict[str, object]]:
+    """Grade code on a CodeContests problem's tests in the local sandbox, holding a scoring slot.
+
+    Runs `custom_eval._ccexec` (one fresh interpreter per test, the problem's
+    limits, the official output check, stopping at the first failing test).
+
+    Args:
+        problem_path: JSON file with the problem's tests and limits.
+        n_tests: Number of tests (sets the kill timeout).
+        time_limit_s: The problem's time limit (sets the kill timeout).
+        code: Extracted code.
+
+    Returns:
+        (passed, details for score metadata).
+    """
+    await sandbox().write_file("solution.py", code)
+    kill_timeout = n_tests * (
+        WALL_TIME_FACTOR * time_limit_s + CODE_CONTESTS_TEST_MARGIN_S
+    )
+    try:
+        async with score_slots():
+            result = await sandbox().exec(
+                [
+                    sys.executable,
+                    "-m",
+                    "custom_eval._ccexec",
+                    problem_path,
+                    "solution.py",
+                    "result.json",
+                ],
+                timeout=int(kill_timeout) + 1,
+                timeout_retry=False,
+            )
+    except TimeoutError:
+        return False, {"status": "runner_timeout"}
+    try:
+        output = json.loads(await sandbox().read_file("result.json"))
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"CodeContests runner wrote no result (exit {result.returncode}): "
+            f"{result.stderr[-MAX_DETAIL_CHARS:]}"
+        ) from None
+    details: dict[str, object] = {
+        "status": output["status"],
+        "tests_passed": output["tests_passed"],
+        "n_tests": output["n_tests"],
+    }
+    if "failed_test" in output:
+        details["failed_test"] = output["failed_test"]
+    if "stderr" in output:
+        details["stderr"] = output["stderr"][-MAX_DETAIL_CHARS:]
+    return bool(output["passed"]), details
