@@ -79,6 +79,7 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `mbpp` | 500 | MBPP, full test split | pass@1 |
 | `mbpp_plus` | 378 | MBPP+ (EvalPlus) | pass@1 |
 | `lcb_v5`, `lcb_v6` | 880, 1055 | LiveCodeBench, whole release v5 / v6 | pass@1 |
+| `codeforces` | 422 | Open-R1 Codeforces, `verifiable` test split (Python prompts; contests of Aug 2024 to Feb 2025, standard input/output) | pass@1 |
 | `ifeval` | 541 | IFEval | prompt-level strict |
 | `ifbench` | 300 | IFBench | prompt-level loose |
 | `infobench` | 500 | InFoBench (Easy and Hard Sets), 2,250 decomposed questions, official judging | DRFR |
@@ -106,6 +107,7 @@ its own; your system prompt carries it.
 | `humaneval*` | `Complete the following Python function.` + the stub in a python fence | the last fenced code block, else the whole output; the official tests, 10 s per program (60 s for plus) |
 | `mbpp*` | `{task}\nYour code should pass these tests:\n\n{3 asserts}` | as above |
 | `lcb_*` | LiveCodeBench's prompt minus its delimiter instructions | as above; the official runner, public + private tests, 6 s per test |
+| `codeforces` | Open-R1's Python prompt minus its code-block instruction | as above; Open-R1's grader (its piston `run` script): official + generated tests, one at a time, stopping at the first failure; the problem's time limit per test and memory limit (`ulimit -v`); exact output after whitespace and yes/no normalization, or the problem's checker |
 | `ifeval`, `ifbench` | the prompt | the official checkers on the whole output (strict and loose, prompt and instruction level) |
 | `infobench` | the instruction, then a line break and the input if the row has one | the whole output, stripped; the judge answers each decomposed question YES or NO (see [LLM judge](#llm-judge)) |
 | `followbench` | the instruction | the whole output, stripped; FollowBench's shipped rule checks (350 instructions), else the judge answers YES or NO for each added constraint (470; see [LLM judge](#llm-judge)) |
@@ -113,7 +115,10 @@ its own; your system prompt carries it.
 | judged | the query / instruction / prompt | the whole output, stripped (see [LLM judge](#llm-judge)) |
 
 Code answers run in Inspect's `local` sandbox; an `if __name__ == "__main__":`
-block in the answer does not run, as in the official graders.
+block in the answer does not run, as in the official graders (`codeforces`
+runs the answer as a program, with `python main.py`, so there it does).
+`codeforces` writes each problem's tests to a temporary folder at the start of
+a run (about 1.5 minutes, 4.7 GB).
 
 **Format rate:** math, outputs with a `\boxed{}`; code, outputs with two lines
 containing ```` ``` ````; `vmlu_dev`/`vmlu_valid`, outputs with a parsed
@@ -188,6 +193,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `mbpp` | `google-research-datasets/mbpp` | `full/test-*.parquet` |
 | `mbpp_plus` | `evalplus/mbppplus` | `data/*.parquet` |
 | `lcb_v5`, `lcb_v6` | `lighteval/code_generation_lite` | `v1/` .. `v5/` (4.2 GB), `v1/` .. `v6/` (4.3 GB); the whole repository is over 100 GB |
+| `codeforces` | `open-r1/codeforces` | `verifiable-prompts/test-*.parquet` (55 MB) and `generated_tests/test_cases_<contest>.parquet` for the split's 63 contests (9.2 GB); the whole repository is over 110 GB |
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` |
 | `infobench` | `kqsong/InFoBench` | `InfoBench.json` (one JSON object per line) |

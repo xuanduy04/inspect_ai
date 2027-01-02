@@ -18,6 +18,12 @@ LCB_TEST_TIMEOUT_S = 6
 LCB_TIMEOUT_MARGIN_S = 60
 """Slack over the LiveCodeBench runner's own global timeout before the process is killed."""
 
+CF_HARD_LIMIT_MARGIN_S = 10
+"""Piston's hard limit over a Codeforces problem's time limit (Open-R1's `run_timeout`)."""
+
+CF_CHECKER_TIMEOUT_S = 10
+"""The Codeforces `run` script's limit for one checker run."""
+
 MAX_DETAIL_CHARS = 2000
 """Truncation for stderr / error text kept in score metadata."""
 
@@ -142,5 +148,59 @@ async def run_lcb(
         "error_code": metadata["error_code"] if "error_code" in metadata else None,
         "error_message": str(metadata["error_message"])[:MAX_DETAIL_CHARS]
         if "error_message" in metadata
+        else None,
+    }
+
+
+async def run_codeforces(
+    problem_path: str, n_tests: int, time_limit: float, code: str
+) -> tuple[bool, dict[str, object]]:
+    """Grade code with the Codeforces runner in the local sandbox, holding a scoring slot.
+
+    Args:
+        problem_path: JSON file with the problem's limits, checker and tests
+            file.
+        n_tests: Number of tests (sets the kill timeout).
+        time_limit: The problem's time limit per test, in seconds.
+        code: Extracted code.
+
+    Returns:
+        (passed, details for score metadata).
+    """
+    await sandbox().write_file("solution.py", code)
+    runner_timeout = (
+        n_tests * (time_limit + CF_HARD_LIMIT_MARGIN_S + CF_CHECKER_TIMEOUT_S) + 5
+    )
+    try:
+        async with score_slots():
+            result = await sandbox().exec(
+                [
+                    sys.executable,
+                    "-m",
+                    "custom_eval._vendor.codeforces.check",
+                    problem_path,
+                    "solution.py",
+                    "result.json",
+                ],
+                timeout=round(runner_timeout + LCB_TIMEOUT_MARGIN_S),
+                timeout_retry=False,
+            )
+    except TimeoutError:
+        return False, {"status": "runner_timeout"}
+    try:
+        output = json.loads(await sandbox().read_file("result.json"))
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"Codeforces runner wrote no result (exit {result.returncode}): "
+            f"{result.stderr[-MAX_DETAIL_CHARS:]}"
+        ) from None
+    failure = output["failure"]
+    return output["passed"], {
+        "status": "passed" if output["passed"] else "failed",
+        "tests_passed": output["tests_passed"],
+        "n_tests": output["n_tests"],
+        "failed_test": failure["test"] if failure is not None else None,
+        "error_message": failure["detail"][-MAX_DETAIL_CHARS:]
+        if failure is not None
         else None,
     }

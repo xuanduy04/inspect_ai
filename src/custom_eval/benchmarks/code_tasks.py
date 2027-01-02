@@ -14,6 +14,7 @@ from custom_eval.benchmarks._code import (
     PROGRAM_TIMEOUT_S,
     extract_code,
     has_code_block,
+    run_codeforces,
     run_lcb,
     run_program,
 )
@@ -41,6 +42,39 @@ LCB_V4 = DataSpec(LCB_REPO, "v4/*.parquet", include=("v4/*",))
 LCB_V5 = DataSpec(LCB_REPO, "v5/*.parquet", include=("v5/*",))
 LCB_V6 = DataSpec(LCB_REPO, "v6/*.parquet", include=("v6/*",))
 """Problems new in each LiveCodeBench release; `release_vN` is the union of `v1` .. `vN`."""
+
+CODEFORCES_REPO = "open-r1/codeforces"
+CODEFORCES = DataSpec(
+    CODEFORCES_REPO,
+    "verifiable-prompts/test-*.parquet",
+    include=("verifiable-prompts/test-*",),
+)
+"""Open-R1 Codeforces `verifiable-prompts` test split (a Python and a C++ row per problem)."""
+
+CODEFORCES_CONTESTS = (
+    1993, 1998, 1999, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009,
+    2010, 2011, 2013, 2014, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026,
+    2027, 2028, 2029, 2030, 2031, 2032, 2033, 2034, 2035, 2036, 2037, 2038, 2039,
+    2040, 2041, 2042, 2043, 2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051, 2053,
+    2055, 2056, 2057, 2059, 2060, 2061, 2062, 2063, 2065, 2066, 2067,
+)  # fmt: skip
+"""Contests of the test split's problems with generated tests (all 63 of its contests)."""
+
+CODEFORCES_TESTS = tuple(
+    DataSpec(
+        CODEFORCES_REPO,
+        f"generated_tests/test_cases_{contest}.parquet",
+        include=(f"generated_tests/test_cases_{contest}.parquet",),
+    )
+    for contest in CODEFORCES_CONTESTS
+)
+"""Open-R1's generated tests of each contest in `CODEFORCES_CONTESTS`, one file each."""
+
+CODEFORCES_FENCE_INSTRUCTION = (
+    "Put your final solution within a single code block:\n```python\n"
+    "<your code here>\n```\n\n"
+)
+"""The format instruction in Open-R1's Python prompt, removed from the user message."""
 
 CODE_METRICS = ("pass",)
 
@@ -129,7 +163,8 @@ def code_pass(benchmark: str) -> Scorer:
     a fenced code block (two lines containing three backticks).
 
     Args:
-        benchmark: `humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus` or `lcb`.
+        benchmark: `humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus`, `lcb` or
+            `codeforces`.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -164,6 +199,10 @@ def code_pass(benchmark: str) -> Scorer:
                     code, meta["test_imports"], [_read_test(meta["test_path"])]
                 ),
                 PLUS_PROGRAM_TIMEOUT_S,
+            )
+        elif benchmark == "codeforces":
+            passed, details = await run_codeforces(
+                meta["problem_path"], meta["n_tests"], meta["time_limit"], code
             )
         else:
             passed, details = await run_lcb(meta["problem_path"], meta["n_tests"], code)
@@ -344,6 +383,119 @@ LCB_VARIANTS = [
 (folders `v1` .. `v5` / `v1` .. `v6`; 880 / 1055 problems)."""
 
 
+def codeforces_prompt(prompt: str) -> str:
+    """Open-R1's Python prompt without its format instruction.
+
+    Raises:
+        ValueError: If the prompt does not hold `CODEFORCES_FENCE_INSTRUCTION`
+            once.
+    """
+    if prompt.count(CODEFORCES_FENCE_INSTRUCTION) != 1:
+        raise ValueError(f"format instruction not found once in: {prompt[:500]!r}")
+    return prompt.replace(CODEFORCES_FENCE_INSTRUCTION, "")
+
+
+def _codeforces(ctx: BuildContext) -> Task:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # The generated tests of a contest are one parquet row group, so each
+    # problem's tests (official, then generated) are written to its own file, one
+    # test per row group, for the runner to read one test at a time.
+    cache = _test_cache("codeforces")
+    columns = [
+        "id",
+        "contest_id",
+        "language",
+        "prompt",
+        "time_limit",
+        "memory_limit",
+        "input_mode",
+        "interaction_format",
+        "generated_checker",
+        "official_tests",
+        "generated_tests",
+        "rating",
+    ]
+    rows = [
+        row
+        for file in CODEFORCES.files(ctx.data_dir)
+        for row in pq.read_table(file, columns=columns).to_pylist()
+        if row["language"] == "python"
+    ]
+    schema = pa.schema([("input", pa.string()), ("output", pa.string())])
+    by_contest: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["input_mode"] != "stdio" or row["interaction_format"]:
+            raise ValueError(f"{row['id']}: not a standard input/output problem")
+        by_contest.setdefault(int(row["contest_id"]), []).append(row)
+    unknown = sorted(set(by_contest) - set(CODEFORCES_CONTESTS))
+    if unknown:
+        raise ValueError(f"contests not in CODEFORCES_CONTESTS: {unknown}")
+    paths: dict[str, Path] = {}
+    for contest, spec in zip(CODEFORCES_CONTESTS, CODEFORCES_TESTS, strict=True):
+        if contest not in by_contest:
+            continue
+        (file,) = spec.files(ctx.data_dir)
+        generated = pq.read_table(file, columns=["problem_id", "input", "output"])
+        ids = generated.column("problem_id").to_pylist()
+        for row in by_contest[contest]:
+            start = ids.index(row["id"]) if row["id"] in ids else 0
+            count = ids.count(row["id"])
+            if (
+                count != (row["generated_tests"] or 0)
+                or ids[start : start + count] != [row["id"]] * count
+            ):
+                raise ValueError(
+                    f"{row['id']}: {count} generated tests in {file.name}, "
+                    f"expected {row['generated_tests']} in one run"
+                )
+            tests = pa.concat_tables(
+                [
+                    pa.Table.from_pylist(row["official_tests"], schema=schema),
+                    generated.slice(start, count).select(["input", "output"]),
+                ]
+            )
+            path = cache / f"{len(paths):04d}.parquet"
+            pq.write_table(tests, path, row_group_size=1, compression="zstd")
+            paths[row["id"]] = path
+        del generated, ids
+    samples: list[Sample] = []
+    for row in rows:
+        problem_path = cache / f"{len(samples):04d}.json"
+        n_tests = len(row["official_tests"]) + (row["generated_tests"] or 0)
+        with open(problem_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "tests_path": str(paths[row["id"]]),
+                    "time_limit": row["time_limit"],
+                    "memory_limit": row["memory_limit"],
+                    "input_mode": row["input_mode"],
+                    "checker": row["generated_checker"],
+                },
+                f,
+            )
+        samples.append(
+            Sample(
+                id=row["id"],
+                input=codeforces_prompt(row["prompt"]),
+                metadata={
+                    "problem_path": str(problem_path),
+                    "n_tests": n_tests,
+                    "time_limit": row["time_limit"],
+                    "memory_limit": row["memory_limit"],
+                    "rating": row["rating"],
+                },
+            )
+        )
+    return Task(
+        name="codeforces",
+        dataset=MemoryDataset(samples, name="codeforces"),
+        scorer=code_pass("codeforces"),
+        sandbox="local",
+    )
+
+
 def _code_benchmark(
     name: str, data: tuple[DataSpec, ...], build: Callable[[BuildContext], Task]
 ) -> Benchmark:
@@ -405,4 +557,5 @@ BENCHMARKS = [
     _code_benchmark("humaneval_plus", (HUMANEVAL_PLUS,), _humaneval_plus),
     _code_benchmark("mbpp_plus", (MBPP_PLUS,), _mbpp_plus),
     *[_lcb_benchmark(variant) for variant in LCB_VARIANTS],
+    _code_benchmark("codeforces", (CODEFORCES, *CODEFORCES_TESTS), _codeforces),
 ]
