@@ -80,13 +80,14 @@ run, add `--resume <run folder>` (see [Resuming a run](#resuming-a-run)).
 | `lcb_v5`, `lcb_v6` | 880, 1055 | LiveCodeBench, whole release v5 / v6 | pass@1 |
 | `ifeval` | 541 | IFEval | prompt-level strict |
 | `ifbench` | 300 | IFBench | prompt-level loose |
+| `infobench` | 500 | InFoBench (Easy and Hard Sets), 2,250 decomposed questions, official judging | DRFR |
 | `vmlu` | 9,833 | VMLU official test: a submission file for vmlu.ai, no local score | - |
 | `vmlu_dev`, `vmlu_valid` | 303, 744 | VMLU dev and validation sets | lenient |
 | `hh_helpful_winrate` | 1947 | HH-RLHF helpful single-turn test prompts vs the chosen response, DPO's judge prompt | win rate |
 | `alpaca_eval2` | 805 | AlpacaEval 2 vs GPT-4 Turbo, official judging | LC win rate |
 | `arena_hard_v01` | 500 | Arena-Hard-Auto v0.1 vs GPT-4-0314, official judging | win rate |
 
-The last three need an LLM judge (see [LLM judge](#llm-judge)).
+`infobench` and the last three need an LLM judge (see [LLM judge](#llm-judge)).
 Implementation choices, deviations from the official evaluations and what was
 verified are in [`src/custom_eval/benchmarks/NOTES.md`](src/custom_eval/benchmarks/NOTES.md).
 
@@ -103,6 +104,7 @@ its own; your system prompt carries it.
 | `mbpp*` | `{task}\nYour code should pass these tests:\n\n{3 asserts}` | as above |
 | `lcb_*` | LiveCodeBench's prompt minus its delimiter instructions | as above; the official runner, public + private tests, 6 s per test |
 | `ifeval`, `ifbench` | the prompt | the official checkers on the whole output (strict and loose, prompt and instruction level) |
+| `infobench` | the instruction, then a line break and the input if the row has one | the whole output, stripped; the judge answers each decomposed question YES or NO (see [LLM judge](#llm-judge)) |
 | VMLU | the question, a blank line, its choices | the choice letter, read leniently (below) |
 | judged | the query / instruction / prompt | the whole output, stripped (see [LLM judge](#llm-judge)) |
 
@@ -140,8 +142,8 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
   so stderrs are clustered by problem. Repeat k uses `seed + k - 1`, since a
   fixed seed repeats identical samples.
 - **Judged in both orders.** LLM judges favour a position, so a win needs both
-  orders (`hh_helpful_winrate`); AlpacaEval 2 and Arena-Hard follow their
-  official code, with only the judge model changed.
+  orders (`hh_helpful_winrate`); AlpacaEval 2, Arena-Hard and InFoBench follow
+  their official code, with only the judge model changed.
 - **Separate generation and scoring pools.** Slow scoring never holds a
   generation slot, so the server never idles; CPU checks run in worker
   processes.
@@ -184,6 +186,7 @@ upload at [vmlu.ai/submit](https://vmlu.ai/submit).
 | `lcb_v5`, `lcb_v6` | `lighteval/code_generation_lite` | `v1/` .. `v5/` (4.2 GB), `v1/` .. `v6/` (4.3 GB); the whole repository is over 100 GB |
 | `ifeval` | `google/IFEval` | `ifeval_input_data.jsonl` |
 | `ifbench` | `allenai/IFBench_test` | `data/*.parquet` |
+| `infobench` | `kqsong/InFoBench` | `InfoBench.json` (one JSON object per line) |
 | `hh_helpful_winrate` | `Anthropic/hh-rlhf` | `helpful-*/test.jsonl.gz` |
 | `alpaca_eval2` | `tatsu-lab/alpaca_eval` | `alpaca_eval_gpt4_baseline.json`, `df_gamed.csv` |
 | `arena_hard_v01` | `lmarena-ai/arena-hard-auto` | `data/arena-hard-v0.1/question.jsonl`, `data/arena-hard-v0.1/model_answer/gpt-4-0314.jsonl` |
@@ -272,9 +275,17 @@ proprietary judges.
   prompt (both orders), `temperature: 0`, `max_tokens: 4096`, a `[[A>B]]`-style
   label with one follow-up turn if missing; `>>` counts 3 battles; the Score
   is the official win rate.
+- `infobench`: InFoBench's official judging (`evaluation.py`): per output, one
+  conversation that asks the decomposed questions in order, the first message
+  holding the official instructions, the row's input (if any) and your
+  output; `temperature: 0`, no system message. A reply starting with yes/no,
+  or holding only one of `YES`/`NO`, answers it; any other reply counts as NO
+  and ends the conversation, so its remaining questions are not counted. The
+  Score is DRFR: YES answers over all answers, pooled over every instruction
+  (and repeat).
 
-`alpaca_eval2` and `arena_hard_v01` send only their official parameters, not
-`judge.sampling`.
+`alpaca_eval2`, `arena_hard_v01` and `infobench` send only their official
+parameters, not `judge.sampling`.
 
 ## Adding a benchmark
 

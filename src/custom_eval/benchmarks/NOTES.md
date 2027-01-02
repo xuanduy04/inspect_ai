@@ -280,6 +280,43 @@ Verified 2026-11-25: on Google's GPT-4 responses, every verdict equals
 upstream's on 540/541 prompts (key 1122: upstream's own random draw changes
 between runs); on IFBench's sample outputs, all 344 instructions identical.
 
+### infobench
+`kqsong/InFoBench` `InfoBench.json` (JSON lines despite `.json`): 500
+instructions (Easy Set 252, Hard Set 248), 2,250 decomposed questions; id =
+`id`. LLM-judged: the rules under Chat (LLM judge) apply. Code:
+`infobench_tasks.py`.
+
+User decisions (2027-01-02): DRFR as the official grader computes it
+(`evaluation.py`); user message `instruction + "\n" + input`, the instruction
+alone without input, both verbatim (the paper says only "concatenation").
+
+From the official code: `SYS_MSG` verbatim, opening the first user message
+(no system message); one conversation per output, each later question sent as
+`{question}\n` after the judge's replies; only `temperature: 0`; its YES/NO
+reading. A reply without YES/NO is a NO and ends the conversation, so the
+remaining questions count nowhere (the paper's formula would count them as
+NO); DRFR = YES answers / answers, pooled (`bool_ratio`).
+
+Chosen (**unreviewed**): the name; the output stripped; the judge's final
+content read (reasoning excluded, as upstream reads `message.content`); a
+context-length error is a reply without YES/NO (upstream retries it forever);
+repeats pooled, stderr clustered by problem, `per_repeat`; `n_no_verdict`.
+Not reported: the paper's Easy/Hard Set DRFR (the official code computes only
+the overall one).
+
+Deviations: the run's judge, not gpt-4-0314; the user's system prompt and
+sampling (the paper decodes greedily).
+
+Quirks (kept verbatim): 19 instructions end with a space; `SYS_MSG` keeps its
+typos and a stray `'''`.
+
+Verified 2027-01-02: the official `evaluation.py` on a scripted client and the
+port on the same replies sent identical conversations (all 500 rows, 2,044
+requests) with identical `eval` lists and DRFR; CLI on mock servers (2
+repeats): 1,000 policy requests as specified, 2,476 judge requests with only
+`temperature: 0` and no system message; metrics equal a recomputation from
+`output_raw/`.
+
 ## Multiple choice (Vietnamese)
 
 ### vmlu, vmlu_dev, vmlu_valid

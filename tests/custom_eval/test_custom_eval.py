@@ -2935,3 +2935,158 @@ def test_prepare_vmlu_checks_and_copies_the_official_files(
     ]:
         with pytest.raises(ValueError, match=message):
             prepare.read_archive(path)  # type: ignore[attr-defined]
+
+
+def test_infobench_judge_prompt_is_the_official_one() -> None:
+    import hashlib
+
+    from custom_eval.benchmarks import BENCHMARKS
+    from custom_eval.benchmarks.infobench_tasks import JUDGE_CONFIG, SYS_MSG
+
+    # sha256 of SYS_MSG in qinyiwei/InfoBench's evaluation.py
+    assert (
+        hashlib.sha256(SYS_MSG.encode()).hexdigest()
+        == "affc3d3d12c62f9ead389d36c5e696b8f425b3f5a0eb97a68249adb7618a8cc0"
+    )
+    assert JUDGE_CONFIG.model_dump(exclude_none=True) == {"temperature": 0.0}
+    infobench = BENCHMARKS["infobench"]
+    assert infobench.judge == "official" and not infobench.judge_no_thinking
+    assert (infobench.headline, infobench.has_format) == ("drfr", False)
+
+
+@pytest.mark.parametrize(
+    "generation,expected",
+    [
+        ("YES", True),
+        ("Yes, it does.", True),
+        ("yes", True),
+        ("NO", False),
+        ("no.", False),
+        ("Nope", False),
+        ("The answer is YES.", True),
+        ("It is NOT met.", False),
+        ("YES and NO", True),
+        ("Both YES and NO", None),
+        ("I cannot tell.", None),
+        ("", None),
+        ("  YES", True),
+        ("  no", None),
+    ],
+)
+def test_infobench_parse_answer(generation: str, expected: bool | None) -> None:
+    from custom_eval.benchmarks.infobench_tasks import parse_answer
+
+    assert parse_answer(generation) is expected
+
+
+class _ScriptedInfoBenchJudge:
+    """Stand-in for the InfoBench judge: replies in order, recording requests."""
+
+    def __init__(self, replies: list[tuple[str, str]]) -> None:
+        self.replies = list(replies)
+        self.requests: list[tuple[list[tuple[str, str]], object]] = []
+
+    async def generate(self, input: list[object], config: object) -> object:
+        from inspect_ai.model import ModelOutput
+
+        self.requests.append(([(m.role, m.text) for m in input], config))  # type: ignore[attr-defined]
+        content, stop_reason = self.replies.pop(0)
+        return ModelOutput.from_content("judge", content, stop_reason=stop_reason)  # type: ignore[arg-type]
+
+
+async def test_infobench_judge_questions_conversation_and_early_stop() -> None:
+    from custom_eval.benchmarks.infobench_tasks import (
+        JUDGE_CONFIG,
+        SYS_MSG,
+        judge_questions,
+    )
+
+    judge = _ScriptedInfoBenchJudge([("YES", "stop"), ("No, it is not.", "stop")])
+    answers, calls = await judge_questions(judge, "ctx {x}", "OUT", ["Q1?", "Q2?"])  # type: ignore[arg-type]
+    assert answers == [True, False]
+    assert [c["verdict"] for c in calls] == [True, False]
+    first = f'{SYS_MSG}\n\nInput:\n"ctx {{x}}"\n\nGenerated Text:\n"OUT"\n\nQuestion:\nQ1?\n'
+    # one conversation: the judge's replies come back before each later question
+    assert [messages for messages, _ in judge.requests] == [
+        [("user", first)],
+        [("user", first), ("assistant", "YES"), ("user", "Q2?\n")],
+    ]
+    assert all(config is JUDGE_CONFIG for _, config in judge.requests)
+
+    # no input: no Input block; a reply without YES/NO ends the conversation
+    judge = _ScriptedInfoBenchJudge([("NO", "stop"), ("Maybe", "stop")])
+    answers, calls = await judge_questions(judge, "", "OUT", ["Q1?", "Q2?", "Q3?"])  # type: ignore[arg-type]
+    assert answers == [False, None]
+    assert len(judge.requests) == 2 and len(calls) == 2
+    assert judge.requests[0][0] == [
+        ("user", f'{SYS_MSG}\n\nGenerated Text:\n"OUT"\n\nQuestion:\nQ1?\n')
+    ]
+
+    # a context-length error is no answer, even if its message holds a NO
+    judge = _ScriptedInfoBenchJudge([("NO room: context too long", "model_length")])
+    answers, calls = await judge_questions(judge, "", "OUT", ["Q1?", "Q2?"])  # type: ignore[arg-type]
+    assert answers == [None]
+    assert calls[0]["judge_stop_reason"] == "model_length"
+
+
+def test_infobench_metrics_pool_every_answer() -> None:
+    from custom_eval.benchmarks.infobench_tasks import infobench_metrics
+    from inspect_ai.log import EvalSample
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.scorer import Score
+
+    def sample(uid: str, epoch: int, answers: list[bool | None]) -> EvalSample:
+        return EvalSample(
+            id=uid,
+            epoch=epoch,
+            input="q",
+            target="",
+            output=ModelOutput.from_content("m", "r"),
+            scores={"s": Score(value={}, metadata={"eval": answers})},
+        )
+
+    problems = [
+        [sample("a", 1, [True, True, False]), sample("a", 2, [True, None])],
+        [sample("b", 1, [False]), sample("b", 2, [True])],
+    ]
+    metrics, extra = infobench_metrics(_CTX, problems, 2)
+    drfr = metrics["drfr"]
+    # 4 YES of 7 answers: a None counts as a NO, unasked questions not at all
+    assert drfr["mean"] == pytest.approx(4 / 7)
+    assert drfr["per_repeat"] == [pytest.approx(2 / 4), pytest.approx(2 / 3)]
+    assert drfr["stderr"] == pytest.approx(ratio_stderr([3.0, 1.0], [5.0, 2.0]))
+    assert extra == {"n_no_verdict": 1}
+    metrics, _ = infobench_metrics(_CTX, [[p[0]] for p in problems], 1)
+    assert "per_repeat" not in metrics["drfr"]
+
+
+def test_infobench_build_reads_the_json_lines_file(tmp_path: Path) -> None:
+    from custom_eval.benchmarks.infobench_tasks import _infobench
+
+    path = tmp_path / "kqsong" / "InFoBench" / "InfoBench.json"
+    path.parent.mkdir(parents=True)
+    rows = [
+        {
+            "id": f"task_{i}",
+            "input": "ctx " if i % 2 else "",
+            "category": "c",
+            "instruction": f"Do {i}. ",
+            "decomposed_questions": [f"Q{j}?" for j in range(5 if i < 250 else 4)],
+            "subset": "Easy_set",
+            "question_label": [["Content"]] * (5 if i < 250 else 4),
+        }
+        for i in range(500)
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    samples = list(_infobench(BuildContext(tmp_path, None)).dataset)
+    assert [s.id for s in samples] == [f"task_{i}" for i in range(500)]
+    # the instruction, a line break and the input, both verbatim
+    assert samples[1].input == "Do 1. \nctx "
+    assert samples[2].input == "Do 2. "
+    assert samples[1].metadata == {
+        "input": "ctx ",
+        "decomposed_questions": ["Q0?", "Q1?", "Q2?", "Q3?", "Q4?"],
+    }
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows[:-1]))
+    with pytest.raises(ValueError, match="expected 500 instructions"):
+        _infobench(BuildContext(tmp_path, None))

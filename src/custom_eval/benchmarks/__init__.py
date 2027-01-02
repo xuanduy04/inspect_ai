@@ -4,6 +4,7 @@ from custom_eval.benchmarks import (
     chat_tasks,
     code_tasks,
     if_tasks,
+    infobench_tasks,
     math_tasks,
     vmlu_tasks,
 )
@@ -15,6 +16,7 @@ BENCHMARKS: dict[str, Benchmark] = {
         *math_tasks.BENCHMARKS,
         *code_tasks.BENCHMARKS,
         *if_tasks.BENCHMARKS,
+        *infobench_tasks.BENCHMARKS,
         *chat_tasks.BENCHMARKS,
         *alpaca_eval_tasks.BENCHMARKS,
         *arena_hard_tasks.BENCHMARKS,
